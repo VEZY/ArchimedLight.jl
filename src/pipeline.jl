@@ -3743,15 +3743,38 @@ function _run_light_sky_cached(
     step_duration_seconds::Real,
     use_full_response::Bool=(cache.mode != :topology_fallback),
 )
+    options = cache.options
+    _nir_interception_enabled_local(options) || (sky = _disable_nir_sky_local(sky))
+    turtle = build_turtle(options, sky)
+    fluxes = compute_directional_fluxes(sky, turtle, options)
+    return _run_light_turtle_cached(
+        cache,
+        sky,
+        turtle,
+        fluxes;
+        step_duration_seconds=step_duration_seconds,
+        use_full_response=use_full_response,
+    )
+end
+
+# One light step from a turtle and its directional fluxes, shared by
+# `run_light(sim, ::SkyState)` and `run_light(sim, ::TurtleGrid, ::DirectionalFluxes)`.
+# Without a meteo row, `sky` only labels the result: the extra-band pass gives
+# every extra band zero irradiance and so never reads it.
+function _run_light_turtle_cached(
+    cache::LightSimulationCache,
+    sky::SkyState,
+    turtle::TurtleGrid,
+    fluxes::DirectionalFluxes;
+    step_duration_seconds::Real,
+    use_full_response::Bool=(cache.mode != :topology_fallback),
+)
     scene = cache.scene
     models = cache.models
     options = cache.options
     ib = cache.resolved_interception_backend
     nir_interception = _nir_interception_enabled_local(options)
     nir_scattering = _nir_scattering_enabled_local(options) && nir_interception
-    nir_interception || (sky = _disable_nir_sky_local(sky))
-    turtle = build_turtle(options, sky)
-    fluxes = compute_directional_fluxes(sky, turtle, options)
 
     prepared = cache.prepared
     responses_cache = nothing
@@ -3974,6 +3997,174 @@ function run_light(sim::LightSimulation, sky::SkyState; step_duration_seconds=no
         step_duration_seconds=step_duration_seconds,
         use_full_response=_use_full_response_for_sim(sim, cache),
     )
+end
+
+"""
+    run_light(sim, turtle::ArchimedLight.TurtleGrid, fluxes::ArchimedLight.DirectionalFluxes;
+              step_duration_seconds)
+
+Run one light step from a sky that is already discretized into directions: a
+turtle of sky sectors, optionally followed by a sun sector, and the irradiance
+of each sector. Use it when the sky distribution comes from elsewhere than
+[`SkyState`](@ref) and `compute_sky`, for example from another sky model, while
+keeping the simulation's radiation cache.
+
+The step uses the cache exactly as `run_light(sim, sky::SkyState)` does. The
+responses of the sky sectors are computed once per turtle and reused by later
+steps with the same sky sectors; only the sun sector is recomputed when it
+moves. Given the turtle and fluxes that `run_light(sim, sky::SkyState)` builds
+itself (`ArchimedLight.build_turtle` and `ArchimedLight.compute_directional_fluxes`),
+both methods return the same light budget.
+
+Arguments:
+
+- `sim`: [`LightSimulation`](@ref) containing the scene, models, options, and
+  lazy cache.
+- `turtle`: the sky discretization, laid out as `ArchimedLight.build_turtle`
+  lays it out. Sector `i` has id `i`. Each direction is a ground-to-sky unit
+  vector in scene coordinates, with a positive vertical component. Sectors with
+  source `:sky` are the fixed sky sectors: there must be at least one, and their
+  weights are their shares of the hemisphere's solid angle, adding up to 1. An
+  optional sun sector (source `:sun`) comes last and carries the direct beam;
+  its weight is not used. A sun sector requires `all_in_turtle=false` in the
+  options, where the cache keeps a slot for it.
+- `fluxes`: PAR and NIR irradiance of each sector on a horizontal plane, in
+  `W m^-2`, with `fluxes.sector_ids` equal to the sector ids. If NIR
+  interception is disabled in the options, the NIR fluxes are ignored, as for
+  a `SkyState`.
+
+Keywords:
+
+- `step_duration_seconds`: duration of the step in seconds. This is required
+  for energy integration.
+
+The `turtle` and `fluxes` arguments are copied, so changing them after the call
+does not affect the simulation's cache. The result's `sky` field is a summary
+of the inputs, used for display: PAR and NIR irradiance are the summed fluxes,
+the direct fraction is the sun sector's share of them, and the sun position is
+the sun sector's direction in geographic coordinates (`NaN` without a sun
+sector). With `include_sky_fraction=true`, the sky fraction is the mean over
+the sky sectors with equal weight, as for every turtle, whatever their weights.
+
+# Examples
+
+```julia
+turtle = ArchimedLight.build_turtle(options, sky)
+fluxes = ArchimedLight.compute_directional_fluxes(sky, turtle, options)
+step = run_light(sim, turtle, fluxes; step_duration_seconds=1800.0)
+```
+"""
+function run_light(
+    sim::LightSimulation,
+    turtle::TurtleGrid,
+    fluxes::DirectionalFluxes;
+    step_duration_seconds=nothing,
+)
+    step_duration_seconds === nothing && throw(ArgumentError(
+        "run_light(sim, turtle, fluxes) requires `step_duration_seconds`, for example " *
+        "`run_light(sim, turtle, fluxes; step_duration_seconds=1800.0)`.",
+    ))
+    duration = _duration_seconds_strict(
+        step_duration_seconds;
+        field_name="step_duration_seconds",
+    )
+    cache = _ensure_light_cache!(sim)
+    turtle, fluxes = _checked_turtle_and_fluxes(turtle, fluxes, cache.options)
+    return _run_light_turtle_cached(
+        cache,
+        _sky_state_summary(turtle, fluxes, cache.options),
+        turtle,
+        fluxes;
+        step_duration_seconds=duration,
+        use_full_response=_use_full_response_for_sim(sim, cache),
+    )
+end
+
+# Validate a turtle and its fluxes given by the user, and return copies laid out
+# as `build_turtle` and `compute_directional_fluxes` lay out their own.
+#
+# The radiation cache relies on this layout without checking it: it matches
+# fluxes to sector responses by position, keeps the sun's response in a slot
+# after the fixed sectors (reserved only when `all_in_turtle` is false), finds
+# the sun with `findfirst`, and keeps a reference to the turtle of the last
+# step. A turtle that breaks these rules would give wrong results silently,
+# and one changed after the call would corrupt the cache, hence the checks and
+# the copies. Directions become `SVector{3,Float64}`, the type `build_turtle`
+# uses, so the copy of a turtle built by `build_turtle` is equal to it.
+function _checked_turtle_and_fluxes(
+    turtle::TurtleGrid,
+    fluxes::DirectionalFluxes,
+    options::LightOptions,
+)
+    sectors = turtle.sectors
+    n = length(sectors)
+    n > 0 || throw(ArgumentError("The turtle has no sectors."))
+    (length(fluxes.sector_ids) == n && length(fluxes.par) == n && length(fluxes.nir) == n) ||
+        throw(ArgumentError(
+            "The fluxes have $(length(fluxes.sector_ids)) sector ids, " *
+            "$(length(fluxes.par)) PAR values and $(length(fluxes.nir)) NIR values, " *
+            "but the turtle has $n sectors.",
+        ))
+    checked = Vector{TurtleSector}(undef, n)
+    n_sky = 0
+    sky_weight = 0.0
+    for (i, sector) in enumerate(sectors)
+        sector.id == i || throw(ArgumentError(
+            "Turtle sector $i has id $(sector.id): sector ids must be 1, 2, ..., n in order.",
+        ))
+        fluxes.sector_ids[i] == i || throw(ArgumentError(
+            "`fluxes.sector_ids[$i]` is $(fluxes.sector_ids[i]), but the turtle sector " *
+            "at that position has id $i.",
+        ))
+        if sector.source == :sky
+            n_sky += 1
+            sky_weight += sector.weight
+        elseif sector.source == :sun
+            i == n || throw(ArgumentError(
+                "The sun sector must be the last turtle sector; found it at position $i of $n.",
+            ))
+            options.all_in_turtle && throw(ArgumentError(
+                "The turtle has a sun sector, but the options set `all_in_turtle=true`. " *
+                "Either set `all_in_turtle=false`, or put the direct beam into the fluxes " *
+                "of the sky sectors and drop the sun sector.",
+            ))
+        else
+            throw(ArgumentError(
+                "Turtle sector $i has source $(repr(sector.source)); expected :sky or :sun.",
+            ))
+        end
+        (length(sector.direction) == 3 && all(c -> c isa Real, sector.direction)) ||
+            throw(ArgumentError(
+                "Turtle sector $i has direction $(repr(sector.direction)); expected three " *
+                "real components.",
+            ))
+        direction = StaticArrays.SVector{3,Float64}(sector.direction)
+        (all(isfinite, direction) && abs(norm(direction) - 1.0) <= 1e-6 && direction[3] > 0.0) ||
+            throw(ArgumentError(
+                "Turtle sector $i has direction $(Tuple(direction)); directions must be " *
+                "ground-to-sky unit vectors with a positive vertical component.",
+            ))
+        (isfinite(sector.weight) && sector.weight >= 0.0) || throw(ArgumentError(
+            "Turtle sector $i has weight $(sector.weight); weights must be finite and " *
+            "non-negative.",
+        ))
+        (isfinite(fluxes.par[i]) && fluxes.par[i] >= 0.0 &&
+         isfinite(fluxes.nir[i]) && fluxes.nir[i] >= 0.0) || throw(ArgumentError(
+            "Sector $i has fluxes PAR = $(fluxes.par[i]) and NIR = $(fluxes.nir[i]); " *
+            "fluxes must be finite and non-negative.",
+        ))
+        checked[i] = TurtleSector(i, direction, sector.weight, sector.source)
+    end
+    n_sky > 0 || throw(ArgumentError(
+        "The turtle has no sky sectors. Scattering and the radiation cache use the sky " *
+        "sectors as fixed directions, so at least one is needed, even if its flux is zero.",
+    ))
+    abs(sky_weight - 1.0) <= 1e-6 || throw(ArgumentError(
+        "The weights of the sky sectors add up to $sky_weight. They are shares of the " *
+        "hemisphere's solid angle and must add up to 1.",
+    ))
+    nir = _nir_interception_enabled_local(options) ? copy(fluxes.nir) : zeros(Float64, n)
+    return TurtleGrid(checked), DirectionalFluxes(collect(1:n), copy(fluxes.par), nir)
 end
 
 function _sky_series_durations(skies::AbstractVector{<:SkyState}, step_duration_seconds)
