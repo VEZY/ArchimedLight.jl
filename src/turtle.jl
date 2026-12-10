@@ -426,6 +426,37 @@ function build_turtle(options::LightOptions, sky::SkyState)
     TurtleGrid(sectors)
 end
 
+# Inverse of `_scene_local_direction`: rotate a scene-local direction back into
+# geographic coordinates.
+function _geographic_direction(direction, options::LightOptions)
+    angle = deg2rad(options.scene_rotation_deg)
+    x, y, z = direction
+    iszero(angle) && return StaticArrays.SVector{3,Float64}(x, y, z)
+    c = cos(angle)
+    s = sin(angle)
+    StaticArrays.SVector{3,Float64}(c * x - s * y, s * x + c * y, z)
+end
+
+# `SkyState` summarizing a turtle and its fluxes, for results of
+# `run_light(sim, turtle, fluxes)`, which have no `SkyState` of their own. PAR and
+# NIR irradiance are the summed horizontal fluxes. The direct fraction is the sun
+# sector's share of the shortwave flux, and the sun position is the sun sector's
+# direction, rotated back to geographic coordinates. Without a sun sector the
+# direct beam, if any, is part of the sky sectors' fluxes (`all_in_turtle`), so
+# the summary counts all flux as diffuse and leaves the sun position as NaN.
+function _sky_state_summary(turtle::TurtleGrid, fluxes::DirectionalFluxes, options::LightOptions)
+    par = sum(fluxes.par)
+    nir = sum(fluxes.nir)
+    isun = findfirst(s -> s.source == :sun, turtle.sectors)
+    isun === nothing && return SkyState(NaN, NaN, par, nir, 0.0, 1.0)
+    total = par + nir
+    direct = total > 0.0 ? (fluxes.par[isun] + fluxes.nir[isun]) / total : 0.0
+    azimuth, elevation = _az_el_from_direction_deg(
+        _geographic_direction(turtle.sectors[isun].direction, options)...,
+    )
+    SkyState(azimuth, elevation, par, nir, direct, 1.0 - direct)
+end
+
 function _directional_flux_substeps(
     meteo_row,
     sky::SkyState,
