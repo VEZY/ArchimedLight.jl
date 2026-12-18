@@ -7,7 +7,7 @@ PlantGeom = "5edaa67e-25db-4eb9-bf81-05d793b2238d"
 PlantSimEngine = "9a576370-710b-4269-adf9-4f603a9c6423"
 
 [compat]
-PlantGeom = "0.20"
+PlantGeom = "0.21"
 PlantSimEngine = "0.15"
 
 [sources]

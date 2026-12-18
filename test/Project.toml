@@ -35,6 +35,6 @@ TestItems = "1c621080-faea-4a02-84b6-bbd5e436b8fe"
 ArchimedLight = {path = ".."}
 
 [compat]
-PlantGeom = "0.20"
+PlantGeom = "0.21"
 PlantMeteo = "0.9"
 PlantSimEngine = "0.15"

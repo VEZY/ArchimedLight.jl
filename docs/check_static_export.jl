@@ -65,12 +65,17 @@ function finish_static_export(build_dir=joinpath(@__DIR__, "build"))
         count(versions_tag, html) == 1 || error("Expected Bonito version metadata script in $page")
         html = replace(html, versions_tag => version_loader)
         extras = "<base href=\"$base\">" * documentation_assets(page)
-        count("<head>", html) == 1 || error("Expected one HTML head in $page")
-        html = replace(html, "<head>" => "<head>" * extras; count=1)
-        write(path, html)
+        write(path, insert_head_assets(html, extras, page))
     end
     check_static_export(build_dir; pages)
     return nothing
+end
+
+function insert_head_assets(html, extras, page)
+    # Bonito may attach attributes to the head. Preserve them and exclude <header>.
+    head_tag = r"<head(?:\s[^>]*)?>"i
+    count(head_tag, html) == 1 || error("Expected one HTML head in $page")
+    return replace(html, head_tag => tag -> tag * extras; count=1)
 end
 
 # These viewers are ordinary static JavaScript; neither opens a Julia connection.
