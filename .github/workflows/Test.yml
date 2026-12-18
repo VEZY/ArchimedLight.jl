@@ -143,7 +143,11 @@ jobs:
             registry_dependencies = filter(info -> info.name in ("PlantGeom", "PlantSimEngine"), collect(values(Pkg.dependencies())))
             @assert any(info -> info.name == "PlantGeom", registry_dependencies)
             for info in registry_dependencies
-                @assert info.version == (info.name == "PlantGeom" ? v"0.20.0" : v"0.15.0")
+                if info.name == "PlantGeom"
+                    @assert v"0.21" <= info.version < v"0.22"
+                else
+                    @assert info.version == v"0.15.0"
+                end
                 @assert !info.is_tracking_path && !info.is_tracking_repo
                 @info "Registered media dependency" name=info.name version=info.version source=info.source
             end

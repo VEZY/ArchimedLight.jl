@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Dependencies
+
+- Support PlantGeom 0.21 alongside 0.20. Tests and documentation use the 0.21 series.
+
 ## v0.3.0
 
 ### Added
