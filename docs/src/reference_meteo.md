@@ -184,6 +184,14 @@ The `:end` and `:center` cases require a positive `duration` or
 `step_duration`. Intervals crossing midnight retain their duration and use the
 appropriate calendar date internally.
 
+When a table supplies only `DateTime` stamps for timing, ArchimedLight infers
+one common duration from at least two strictly increasing, evenly spaced
+stamps. For irregular observations, supply a duration for every row or
+explicit interval bounds. For example, contiguous measurements starting at
+08:00, 08:30 and 09:30 and ending at 10:30 need
+`duration = [1800.0, 3600.0, 3600.0]` in seconds. Shorter explicit durations
+can represent gaps. The last timestamp alone cannot establish the final end.
+
 For example, Open-Meteo labels its hourly radiation with the **end** of the
 averaging interval: radiation timestamped 19:00 represents 18:00–19:00.
 Its other variables, such as air temperature, can describe the instantaneous
