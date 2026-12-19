@@ -109,6 +109,46 @@ end
     @test cached.cache === nothing
 end
 
+@testitem "Prepared light follows a refreshed PlantGeom scene" tags = [:beginner_api, :fast] begin
+    using ArchimedLight, Dates
+    import PlantGeom
+
+    scene = PlantGeom.make_scene(domain=(0.0, 0.0, 1.0, 1.0)) do builder
+        source = joinpath(@__DIR__, "..", "example_1", "scene", "opf", "simple_OPF_shapes.opf")
+        PlantGeom.add_plant!(builder, source; group="simple_plant", id=1)
+    end
+    models = models_for("simple_plant" => ("*" => translucent(par=0.15, nir=0.90),))
+    options = LightOptions(turtle_sectors=6, scattering=false, pixel_size=0.04,
+        toricity=false, cache_radiation=true)
+    row = (; date=DateTime(2026, 6, 1, 12), duration=3600.0,
+        Ri_PAR_f=500.0, Ri_NIR_f=50.0, sun_azimuth=180.0,
+        sun_elevation=65.0, direct_fraction=0.5)
+    sim = LightSimulation(scene, models; options)
+    initial = run_light(sim, row)
+    initial_cache = sim.cache
+    run_light(sim, row)
+    @test sim.cache === initial_cache
+
+    PlantGeom.add_ground!(scene; nx=2, ny=2, group="simple_plant", type="Leaf", id=2)
+    after = run_light(sim, row)
+    fresh = run_light(LightSimulation(scene, models; options), row)
+    @test sim.cache !== initial_cache
+    @test length(after.render_geometry.face2node) > length(initial.render_geometry.face2node)
+    @test after.render_geometry.face2node == fresh.render_geometry.face2node
+    @test after.budget.absorbed_energy.total.par == fresh.budget.absorbed_energy.total.par
+    @test after.budget.absorbed_energy.total.nir == fresh.budget.absorbed_energy.total.nir
+    rebuilt = sim.cache
+    run_light(sim, row)
+    @test sim.cache === rebuilt
+
+    # A revision change on the tree alone does not refresh the merged geometry.
+    PlantGeom.bump_scene_version!(scene.mtg)
+    @test_throws ArgumentError run_light(sim, row)
+    @test_throws ArgumentError run_light(sim, row)
+    update_scene!(sim, PlantGeom.prepare_scene(scene.mtg; scene_xy_bounds=scene.scene_xy_bounds))
+    @test run_light(sim, row).budget.absorbed_energy.total.par == fresh.budget.absorbed_energy.total.par
+end
+
 @testitem "Beginner API write_component_values" tags = [:beginner_api, :fast] begin
     using ArchimedLight
     using CSV

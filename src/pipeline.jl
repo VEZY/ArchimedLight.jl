@@ -1770,6 +1770,8 @@ end
 
 mutable struct LightSimulationCache
     scene::PlantGeom.SceneGeometry
+    scene_revision::Union{Nothing,Int}
+    scene_face2node::Vector{Int}
     models::LightModels
     options::LightOptions
     interception_backend::Any
@@ -2250,6 +2252,8 @@ function prepare_light_cache(
     mode = _cache_mode_for(prepared, options, ib, limit)
     return LightSimulationCache(
         scene,
+        _light_scene_revision(scene),
+        scene.face2node,
         models,
         options,
         interception_backend,
@@ -2359,8 +2363,22 @@ function _drop_light_cache!(sim::LightSimulation)
     return sim
 end
 
+_light_scene_revision(scene) = scene.mtg === nothing ? nothing : PlantGeom.scene_version(scene)
+
 function _ensure_light_cache!(sim::LightSimulation)
-    sim.cache !== nothing && return sim.cache
+    cache = sim.cache
+    if cache !== nothing
+        # PlantGeom replaces the face map when rebuilding the merged mesh.
+        # A version bump alone can also mean that only the MTG was edited.
+        if cache.scene === sim.scene && cache.scene_face2node === sim.scene.face2node
+            cache.scene_revision == _light_scene_revision(sim.scene) && return cache
+            throw(ArgumentError(
+                "The scene MTG changed without a refreshed face map. " *
+                "Rebuild the scene geometry and call `update_scene!(sim, new_scene)` before running light.",
+            ))
+        end
+        _drop_light_cache!(sim)
+    end
     report = check_simulation(sim)
     if !isempty(report.errors)
         error(_validation_error_message(
