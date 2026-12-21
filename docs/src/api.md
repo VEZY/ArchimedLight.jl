@@ -408,12 +408,33 @@ step = run_light(sim, turtle, fluxes; step_duration_seconds=1800.0, light_vector
 Number the sectors from 1 in grid order and use the same IDs in the fluxes.
 Each `ArchimedLight.TurtleSector` points upwards in scene coordinates.
 The `:sky` weights are solid-angle shares that sum to 1. With
-`all_in_turtle=false`, an optional `:sun` sector comes last. The CPU
-radiation cache can reuse fixed sectors while the sun moves.
+`all_in_turtle=false`, an optional `:sun` sector comes last.
 
-Supply each sector's horizontal PAR and NIR irradiance in W m⁻², with its
-weight already included. The direction uses received PAR from the sky and
-sun. Geometric `sky_fraction` uses the solid-angle weights and excludes the sun.
+For example, suppose a sky model reports 20 and 30 W m⁻² of horizontal PAR
+from two diffuse sectors, plus 50 W m⁻² of direct PAR. The corresponding
+NIR inputs are 10, 15 and 80 W m⁻². These illustrative fluxes already
+include each sector’s weight. Use a finer grid for quantitative work.
+
+```julia
+sectors = [
+    ArchimedLight.TurtleSector(1, (0.0, 0.0, 1.0), 0.75, :sky),
+    ArchimedLight.TurtleSector(2, (0.8, 0.0, 0.6), 0.25, :sky),
+    ArchimedLight.TurtleSector(3, (0.0, 0.6, 0.8), 0.00, :sun),
+]
+grid = ArchimedLight.TurtleGrid(sectors)
+fluxes = ArchimedLight.DirectionalFluxes([1, 2, 3], [20., 30., 50.], [10., 15., 80.])
+step = run_light(sim, grid, fluxes; step_duration_seconds=600., light_vector_nodes=:all)
+```
+
+The sun covers zero solid angle in this grid and contributes half of the
+incoming PAR. The receiver's `light_vector` depends on the PAR that reaches
+it after shading. The [geometric sky view](outputs.md) combines each
+diffuse weight with the visible projected area and direction.
+
+With `cache_radiation=true`, both [CPU and GPU rasterizers](gpu_backends.md)
+can reuse the visibility of the fixed sky sectors while the sun moves.
+Changing only the fluxes requires no new projection if the responses fit
+in the radiation cache.
 
 The returned `step.sky` summarizes the supplied fluxes. Its direct fraction
 is the explicit sun's share of total PAR and NIR irradiance. Sun angles are
