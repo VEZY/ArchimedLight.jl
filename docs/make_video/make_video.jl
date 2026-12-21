@@ -65,7 +65,8 @@ function generate_video(scene, output_video_path::AbstractString; toricity=true,
     series = run_light(sim, meteo_gen)
 
     # Make a video of the light simulation:
-    fig = Figure(size=(900, 700))
+    # Reserve room for the vertical axis label on both standard and HiDPI displays.
+    fig = Figure(size=(900, 700), figure_padding=(60, 16, 16, 16))
     ax = Axis3(
         fig[1, 1],
         aspect=:data,
