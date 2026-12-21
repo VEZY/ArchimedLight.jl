@@ -878,6 +878,16 @@ end
         @test kernel.runtime_cache === cache
         @test final_state(simulation, :bud).light_vector ≈ [0.0, 0.0, 1.0] atol=1e-8
         @test light.cache.resolved_interception_backend === backend
+
+        # Rebuilding a merged mesh can replace its face map while the tree
+        # and the publication targets keep the same identities.
+        scene.face2node = copy(scene.face2node)
+        continue!(simulation)
+        @test kernel.runtime_cache !== cache
+        @test kernel.runtime_cache.result_metadata === light.cache.component_metadata
+        @test light.cache.scene_face2node === scene.face2node
+        @test final_state(simulation, :leaf).aPPFD ≈ reference.aPPFD[leaf_row]
+        @test final_state(simulation, :bud).light_vector ≈ [0.0, 0.0, 1.0] atol=1e-8
     end
 end
 

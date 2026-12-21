@@ -781,6 +781,7 @@ function _run_distributed_light!(
     light_cache = model.simulation.cache
     metadata_changed =
         light_cache === nothing ||
+        light_cache.scene_face2node !== scene.face2node ||
         light_cache.component_metadata !== cache.result_metadata
     owner_map_current = PlantGeom.source_owner_map_iscurrent(
         cache.owner_map,
