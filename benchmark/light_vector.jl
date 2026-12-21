@@ -126,4 +126,39 @@ function run_raster_cases(device; samples=31, selected=true)
     end
 end
 
+"""Compare the bundled coffee scene by component type, including dim metamers."""
+function run_coffee(device; samples=11)
+    config = joinpath(dirname(dirname(pathof(ArchimedLight))), "example_2", "config.yml")
+    opts, scene, meteo, models = ArchimedLight.read_config(config; plot_paving_override=25)
+    options = LightOptions(opts; scattering=false, pixel_size=0.005, turtle_sectors=16,
+        all_in_turtle=false, toricity=true, cache_radiation=false,
+        cache_pixel_table=false, include_sky_fraction=false)
+    backend = RasterGPUBackend(; backend=device, max_hits_per_pixel=64, tile_face_capacity=128)
+    cpu = LightSimulation(scene, models; options)
+    gpu = LightSimulation(scene, models; options, interception_backend=backend)
+    row = first(meteo)
+    function solve(sim, nodes)
+        step = run_light(sim, row; light_vector_nodes=nodes)
+        sim === gpu && KernelAbstractions.synchronize(device)
+        return step
+    end
+    ref, actual = solve(cpu, :all), solve(gpu, :all)
+    @assert gpu.cache.rastergpu_data.backend === device
+    @assert keys(ref.light_vector) == keys(actual.light_vector)
+    metadata = ref.node_metadata
+    println((; device, nodes=length(ref.light_vector), faces=length(cpu.cache.prepared.geometry.faces)))
+    for type in unique(metadata.type)
+        ids = [id for (id, t) in zip(metadata.node_id, metadata.type) if t == type]
+        differences = [norm(actual.light_vector[i] - ref.light_vector[i]) for i in ids]
+        powers = [abs(actual.directional_par_power[i] - ref.directional_par_power[i]) for i in ids]
+        hits = count(i -> ref.first_order.hits_per_node[i] != actual.first_order.hits_per_node[i], ids)
+        println((; type, n=length(ids), hits_mismatch=hits, vector_error=maximum(differences),
+            above_1e_5=count(>(1e-5), differences), power_error_W=maximum(powers)))
+    end
+    for sim in (cpu, gpu)
+        println(typeof(sim.cache.resolved_interception_backend))
+        measure((default=() -> solve(sim, nothing), metamers=() -> solve(sim, (:Metamer,))), samples, 1)
+    end
+end
+
 end

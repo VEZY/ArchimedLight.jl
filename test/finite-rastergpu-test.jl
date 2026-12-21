@@ -1,3 +1,14 @@
+@testitem "RasterGPU preserves projected areas of small translated facets" tags=[:fast, :raster_gpu] begin
+    # Use the represented Float32 coordinates in the independent reference.
+    # This separates loss in the determinant from input rounding.
+    x, y = 1.6f0, 1.4f0
+    u, v = 1.60001f0, 1.4001f0
+    expected = (Float64(u) - x) * (Float64(v) - y) / 2
+    area = ArchimedLight._rastergpu_triangle_area_xy
+    @test area(x, y, u, y, x, v) ≈ expected rtol=2eps(Float32)
+    @test area(x, y, x, v, u, y) ≈ expected rtol=2eps(Float32)
+end
+
 @testitem "Finite native raster reuses direction canvases without stale pixels" tags=[:fast, :synthetic, :raster_gpu, :finite_projection] setup=[HelperModule] begin
     import KernelAbstractions
     using StaticArrays: SVector

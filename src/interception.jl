@@ -2462,7 +2462,9 @@ end
     x3::Float32,
     y3::Float32,
 )
-    return abs(x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2)) * 0.5f0
+    # Form the determinant from local edges. Absolute coordinates lose
+    # significant digits for small facets away from the origin in Float32.
+    return abs((x2 - x1) * (y3 - y1) - (x3 - x1) * (y2 - y1)) * 0.5f0
 end
 
 @inline function _rastergpu_normal(

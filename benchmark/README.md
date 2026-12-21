@@ -51,8 +51,14 @@ with radiation and pixel caches off. The three cases cover finite and toric
 domains without scattering, then finite geometry with up to three scattering
 iterations. The timer includes the full warm solve, returned maps and device
 synchronization. Bytes count Julia host allocations. Each run checks the
-resolved backend, hits and absorbed fluxes, and reports the largest absolute
-differences in PAR power (W) and vector norm of the difference.
+resolved backend, hits and absorbed fluxes, and reports the largest
+absolute PAR power difference (W) and Euclidean distance between vectors.
+
+For a second comparison on curved botanical geometry, run
+`LightVectorBench.run_coffee(device)`. This uses the first configured weather
+row of `example_2`, 25 ground cells, toric 5 mm pixels, 16 diffuse sectors and
+a separate sun. The timed cases compare the default and metamer selection.
+The untimed comparison reports errors for every type, including the ground.
 
 To include PlantSimEngine publication, use the `benchmark/plantsimengine`
 environment. Load `benchmark/plantsimengine/selected_outputs.jl` and call
