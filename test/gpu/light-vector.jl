@@ -89,6 +89,37 @@ function test_raster_light_vectors(device)
         end
     end
 
+    @testset "CPU scattering needs no GPU edge storage" begin
+        # A dense graph cannot fit in one byte. Only the CPU builds it here.
+        backend = RasterGPUBackend(; backend=device, max_hits_per_pixel=8,
+            tile_face_capacity=16, edge_accumulation=:dense_atomic, dense_edge_limit_bytes=1)
+        for cache_radiation in (false, true)
+            opts = LightOptions(; pixel_size=0.02, turtle_sectors=6, all_in_turtle=false,
+                toricity=false, scattering=true, scattering_max_iter=3, cache_radiation,
+                cache_pixel_table=false)
+            cpu = LightSimulation(scene, models; options=opts)
+            mixed = LightSimulation(scene, models; options=opts, interception_backend=backend,
+                scattering_backend=ArchimedLight.RaycastScatteringBackend())
+            for sky in (first(skies), last(skies))
+                ref = run_light(cpu, sky; step_duration_seconds=600., light_vector_nodes=:all)
+                step = run_light(mixed, sky; step_duration_seconds=600., light_vector_nodes=:all)
+                data = mixed.cache.rastergpu_data
+                @test data.backend === device
+                @test data.dense_edge_counts_dev === nothing
+                @test data.edge_keys_dev === nothing
+                for id in keys(ref.light_vector)
+                    @test step.light_vector[id] ≈ ref.light_vector[id] atol=1e-5
+                end
+                for band in (:par, :nir)
+                    actual = getproperty(step.scattering.added_power, band)
+                    reference = getproperty(ref.scattering.added_power, band)
+                    @test keys(actual) == keys(reference)
+                    @test all(isapprox(actual[id], reference[id]; atol=1e-6, rtol=1e-5) for id in keys(actual))
+                end
+            end
+        end
+    end
+
     @testset "Top hit and overflow diagnostics" begin
         # Removing the sensor model selects the stackless top-hit projection.
         ordinary = models_for("tree" => ("*" => translucent(par=0.15, nir=0.5),))

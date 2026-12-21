@@ -5584,8 +5584,9 @@ _auto_finite_device(::Any) = false
 
 function _auto_finite_fits(points, nfaces, pitch, budget)
     (isempty(points) || !(isfinite(pitch) && pitch > 0) || budget === nothing) && return false
-    # The 3D bounding-box diagonal bounds either projected span, even for
-    # oblique suns. Account for rounding at both ends of the pixel grid.
+    # Estimate a nominal grid before directions are known. The diagonal bounds
+    # physical spans only. Low suns reduce the vertical pitch by abs(dz), so
+    # each direction still needs its own capacity checks.
     lo = hi = StaticArrays.SVector{3,Float64}(first(points))
     for point in points
         p = StaticArrays.SVector{3,Float64}(point)

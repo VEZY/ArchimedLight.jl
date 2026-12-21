@@ -38,9 +38,8 @@ function _rastergpu_sector_responses(
     observed = emitters ? Dict{Tuple{Int,Int},Float64}() : nothing
     escaped = emitters ? Dict{Int,Float64}() : nothing
     # An explicitly requested CPU scattering graph has its own projection.
-    share_projection = options.scattering &&
-        (cache.scattering_backend === nothing || cache.scattering_backend isa RasterGPUScatteringBackend)
-    counts = share_projection ? _RasterGPUScatteringCounts(data) : nothing
+    needs_edges = _rastergpu_needs_edges(options, cache.scattering_backend)
+    counts = needs_edges ? _RasterGPUScatteringCounts(data) : nothing
     for (i, sector) in pairs(turtle.sectors)
         weight = counts === nothing ? 0.0 : _scattering_direction_weight(sector)
         _rastergpu_project_direction!(data, sector.direction, options;

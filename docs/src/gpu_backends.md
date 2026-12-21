@@ -51,11 +51,19 @@ you need them. The radiation cache works with both rasterizers.
 The finite threshold includes the cost of the first solve on a new mesh.
 On an M3 Max at 2 mm with seven directions, the CPU was faster at 41,388
 faces and Metal was faster at 59,948 faces on subsampled coffee plants.
-For a conservative estimate of the largest projection, the selector divides
-the mesh bounding-box diagonal by the pixel size, rounds up, then adds three
-pixels. It keeps the CPU if that side exceeds 1,024 pixels, if the square
-would exceed five pixels per face or have more than 16 faces per pixel,
-or if the estimated temporary storage exceeds the available Metal budget.
+The selector estimates a nominal grid size before it knows the sky
+directions. It divides the mesh bounding-box diagonal by the pixel size,
+rounds up, then adds three pixels. It keeps the CPU if that side exceeds
+1,024 pixels, if the square would exceed five pixels per face or have
+more than 16 faces per pixel, or if the estimated temporary storage
+exceeds the available Metal budget.
+
+Low sun angles can require a taller grid because the vertical pixel spacing
+scales with the absolute vertical component of the ray direction. The GPU
+checks the actual buffer sizes as the grid grows. If a direction exceeds
+a memory or capacity limit, the simulation raises an error. For such skies,
+choose the CPU explicitly or adjust the resolution or GPU limits.
+
 Use `cache_summary(sim).device` after the first step to check the choice.
 Rebuilding a simulation after a scene change reevaluates the choice.
 

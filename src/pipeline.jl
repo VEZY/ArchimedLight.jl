@@ -2229,6 +2229,10 @@ function _cache_mode_for(
     return options.all_in_turtle ? :full : :partial
 end
 
+# Only the GPU scattering path consumes edges from the interception pass.
+_rastergpu_needs_edges(options, scattering_backend) =
+    options.scattering && (scattering_backend === nothing || scattering_backend isa RasterGPUScatteringBackend)
+
 function prepare_light_cache(
     scene::PlantGeom.SceneGeometry,
     models::LightModels,
@@ -2275,7 +2279,8 @@ function prepare_light_cache(
     estimated = prepared === nothing ? 0 : _estimate_light_cache_entry_bytes(prepared, options)
     rastergpu_data = nothing
     if ib isa RasterGPUBackend && prepared !== nothing
-        rastergpu_data = _rastergpu_scene_data(prepared, ib.config; needs_edges=options.scattering)
+        rastergpu_data = _rastergpu_scene_data(prepared, ib.config;
+            needs_edges=_rastergpu_needs_edges(options, scattering_backend))
     end
     mode = _cache_mode_for(prepared, options, ib, limit)
     return LightSimulationCache(
@@ -3631,8 +3636,9 @@ end
             options;
             include_budget_maps=true,
         ))
+        needs_edges = _rastergpu_needs_edges(options, cache.scattering_backend)
         rastergpu_data = cache.rastergpu_data === nothing ?
-                         _rastergpu_scene_data(prepared, ib.config; needs_edges=options.scattering) :
+                         _rastergpu_scene_data(prepared, ib.config; needs_edges) :
                          cache.rastergpu_data
         # Additional shortwave bands share visibility and transfer links.
         # Keep reduced responses only for this step, even with no radiation
@@ -3645,10 +3651,7 @@ end
             first = _combine_sector_responses(responses_cache, fluxes)
             return _LightStepInterception(first, prepared, responses_cache, nothing, rastergpu_data, nothing)
         end
-        # Keep an explicitly requested CPU scattering backend independent.
-        share_projection = options.scattering &&
-            (cache.scattering_backend === nothing || cache.scattering_backend isa RasterGPUScatteringBackend)
-        counts = share_projection ? _RasterGPUScatteringCounts(rastergpu_data) : nothing
+        counts = needs_edges ? _RasterGPUScatteringCounts(rastergpu_data) : nothing
         sky_sum = options.include_sky_fraction ? zeros(Float64, length(prepared.geometry.node_ids)) : nothing
         first = _compute_first_order_rastergpu(rastergpu_data, turtle, fluxes, options;
             directional, scattering_counts=counts, sky_sum)
