@@ -4872,9 +4872,9 @@ function _rastergpu_scene_data(
         ),
     )
 
-    vertex_x = Float32[v[1] for v in geometry.vertices]
-    vertex_y = Float32[v[2] for v in geometry.vertices]
-    vertex_z = Float32[v[3] for v in geometry.vertices]
+    vertex_x = Vector{Float32}(undef, n_vertices)
+    vertex_y = similar(vertex_x)
+    vertex_z = similar(vertex_x)
     face_i = Int32[f[1] for f in geometry.faces]
     face_j = Int32[f[2] for f in geometry.faces]
     face_k = Int32[f[3] for f in geometry.faces]
@@ -4895,7 +4895,10 @@ function _rastergpu_scene_data(
     pavement_node_mask_dev = _rastergpu_allocate(backend, Bool, n_nodes)
     node_ids_dev = _rastergpu_allocate(backend, Int, n_nodes)
 
-    n_vertices > 0 && begin
+    # Finite grids fill every coordinate from the directional frame before
+    # the first kernel. Only periodic grids reuse the world coordinates.
+    if n_vertices > 0 && geometry.projection_workspace === nothing
+        _rastergpu_pack_vertices!(vertex_x, vertex_y, vertex_z, geometry.vertices)
         KernelAbstractions.copyto!(backend, vertex_x_dev, vertex_x)
         KernelAbstractions.copyto!(backend, vertex_y_dev, vertex_y)
         KernelAbstractions.copyto!(backend, vertex_z_dev, vertex_z)
@@ -5057,21 +5060,28 @@ function _rastergpu_grow_direction_buffers!(data::RasterGPUSceneData, plotbox)
     return data
 end
 
+# The projection frame comes from untyped scene fields. Specialize the whole
+# conversion on its vertex array so dispatch happens once per direction.
+function _rastergpu_pack_vertices!(x, y, z, vertices)
+    for host in (x, y, z)
+        length(host) == length(vertices) || resize!(host, length(vertices))
+    end
+    @inbounds for i in eachindex(vertices)
+        v = vertices[i]
+        x[i] = Float32(v[1])
+        y[i] = Float32(v[2])
+        z[i] = Float32(v[3])
+    end
+    return nothing
+end
+
 function _rastergpu_direction_inputs!(data::RasterGPUSceneData, direction, options::LightOptions)
     geometry = data.prepared.geometry
     inputs = _projection_raster_inputs(geometry.vertices, geometry.faces, direction,
         options, geometry.plotbox, geometry.projection_workspace)
     _rastergpu_grow_direction_buffers!(data, inputs.plotbox)
     if !options.toricity || geometry.projection_workspace !== nothing
-        vertices = inputs.vertices
-        for host in (data.vertex_x_host, data.vertex_y_host, data.vertex_z_host)
-            length(host) == length(vertices) || resize!(host, length(vertices))
-        end
-        @inbounds for i in eachindex(vertices)
-            data.vertex_x_host[i] = Float32(vertices[i][1])
-            data.vertex_y_host[i] = Float32(vertices[i][2])
-            data.vertex_z_host[i] = Float32(vertices[i][3])
-        end
+        _rastergpu_pack_vertices!(data.vertex_x_host, data.vertex_y_host, data.vertex_z_host, inputs.vertices)
         KernelAbstractions.copyto!(data.backend, data.vertex_x_dev, data.vertex_x_host)
         KernelAbstractions.copyto!(data.backend, data.vertex_y_dev, data.vertex_y_host)
         KernelAbstractions.copyto!(data.backend, data.vertex_z_dev, data.vertex_z_host)

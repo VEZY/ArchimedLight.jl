@@ -9,6 +9,33 @@
     @test area(x, y, x, v, u, y) ≈ expected rtol=2eps(Float32)
 end
 
+@testitem "Finite raster vertex staging reuses storage as the mesh grows" tags=[:fast, :raster_gpu, :finite_projection] setup=[HelperModule] begin
+    import KernelAbstractions
+    using StaticArrays: SVector
+    AL = ArchimedLight
+    function staging_bytes(n)
+        scene = HelperModule._synthetic_horizontal_scene(
+            fill((x0=0.0, x1=1.0, y0=0.0, y1=1.0, z=0.0), n))
+        options = AL.LightOptions(toricity=false, pixel_size=0.05, cache_pixel_table=false)
+        prepared = AL._prepare_interception_data(scene, HelperModule._default_synthetic_models(), options)
+        config = AL.RasterGPUBackendConfig(backend=KernelAbstractions.CPU(),
+            max_hits_per_pixel=8, tile_face_capacity=16)
+        data = AL._rastergpu_scene_data(prepared, config)
+        direction = SVector(0.0, 0.6, 0.8)
+        AL._rastergpu_direction_inputs!(data, direction, options)
+        vertices = prepared.geometry.projection_workspace.vertices
+        @test data.vertex_x_dev == Float32[v[1] for v in vertices]
+        @test data.vertex_y_dev == Float32[v[2] for v in vertices]
+        @test data.vertex_z_dev == Float32[v[3] for v in vertices]
+        return minimum(1:3) do _
+            @allocated AL._rastergpu_direction_inputs!(data, direction, options)
+        end
+    end
+    # Allow fixed runtime overhead, but no heap objects per vertex.
+    small = staging_bytes(1)
+    @test staging_bytes(1024) <= small + 16 * 1024
+end
+
 @testitem "Finite native raster reuses direction canvases without stale pixels" tags=[:fast, :synthetic, :raster_gpu, :finite_projection] setup=[HelperModule] begin
     import KernelAbstractions
     using StaticArrays: SVector
