@@ -57,9 +57,9 @@ The separate [`component_values`](@ref) table API names this quantity
 `radiative_mesh_area`.
 
 Both presets also publish dimensionless `sky_fraction`, the mesh-area-weighted
-mean of `LightStepResult.sky_fraction` over each organ's components. This
-preserves the solver's existing mean-visible-projected-area convention without
-rescaling it. It remains available under zero incident radiation.
+mean of the two-face isotropic upper-hemisphere longwave view factors in
+`LightStepResult.sky_fraction`. It remains available under zero incident
+shortwave radiation.
 
 `light_vector` works with CPU and GPU raster backends. It is a dimensionless
 `SVector{3,Float64}` pointing toward the visible sun and sky in scene

@@ -122,4 +122,41 @@ function test_raster_light_vectors(device)
             @test_throws "observed_max_hits_per_pixel" overflow(16, 1)
         end
     end
+
+    @testset "Prescribed sky and receiver selection survive scene changes" begin
+        opts = LightOptions(; pixel_size=0.02, turtle_sectors=6, all_in_turtle=false,
+            toricity=false, scattering=false, include_sky_fraction=true,
+            cache_radiation=false, cache_pixel_table=false)
+        backend = RasterGPUBackend(; backend=device, tile_face_capacity=64, max_hits_per_pixel=16)
+        sim = LightSimulation(scene, models; options=opts, interception_backend=backend)
+        fluxes = ArchimedLight.DirectionalFluxes([1, 2, 3], [20., 30., 50.], [100., 7., 0.])
+        function compare_receivers(y)
+            grid = ArchimedLight.TurtleGrid([
+                ArchimedLight.TurtleSector(1, (0., 0., 1.), 0.75, :sky),
+                ArchimedLight.TurtleSector(2, (0.8, 0., 0.6), 0.25, :sky),
+                ArchimedLight.TurtleSector(3, (0., y, 0.8), 0., :sun),
+            ])
+            solve(model) = run_light(model, grid, fluxes; step_duration_seconds=600.,
+                light_vector_nodes=(:Bud,))
+            actual = solve(sim)
+            reference = solve(LightSimulation(scene, models; options=sim.options))
+            @test sim.cache.rastergpu_data.backend === device
+            @test keys(actual.light_vector) == keys(reference.light_vector)
+            @test length(actual.light_vector) == 2
+            @test actual.first_order.hits_per_node == reference.first_order.hits_per_node
+            for id in keys(reference.light_vector)
+                @test actual.light_vector[id] ≈ reference.light_vector[id] atol=1e-5
+                @test actual.directional_par_power[id] ≈ reference.directional_par_power[id] atol=1e-5
+                @test actual.sky_fraction[id] ≈ reference.sky_fraction[id] atol=1e-5
+            end
+        end
+        compare_receivers(0.6)
+        original = sim.cache.rastergpu_data
+        PG.add_ground!(scene; nx=2, ny=2, group="tree", type="Leaf", id=4)
+        compare_receivers(-0.6)
+        @test original !== sim.cache.rastergpu_data
+        update_options!(sim, LightOptions(opts; pixel_size=0.01))
+        @test sim.cache === nothing
+        compare_receivers(0.6)
+    end
 end

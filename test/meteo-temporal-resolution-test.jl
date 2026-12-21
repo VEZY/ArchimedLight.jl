@@ -1,3 +1,33 @@
+@testitem "DateTime inference requires regular radiation intervals" tags=[:meteo, :fast, :temporal_resolution] begin
+    using Dates
+    options = ArchimedLight.LightOptions(turtle_sectors=6, all_in_turtle=false)
+    start = DateTime(2026, 6, 1, 8)
+    data = (; date=start .+ Minute.([0, 30, 90]), Ri_PAR_f=fill(500.0, 3),
+        Ri_NIR_f=fill(50.0, 3), sun_azimuth=fill(180.0, 3),
+        sun_elevation=fill(35.0, 3), direct_fraction=fill(0.5, 3))
+    function intervals(table)
+        rows = ArchimedLight.prepare_meteo(table, options)
+        return map(collect(enumerate(rows))) do (i, row)
+            step = ArchimedLight._resolve_meteo_step(row, options; row_index=i).step
+            (step.start_hour, step.end_hour)
+        end
+    end
+    @test_throws ArgumentError intervals(data)
+    report = ArchimedLight.check_meteo(data; options)
+    @test any(message -> occursin("step_duration", message), report.errors)
+    @test_throws ArgumentError intervals(merge(data, (; date=fill(start, 3))))
+    @test intervals(merge(data, (; date=start .+ Minute.([0, 30, 60])))) ==
+        [(8.0, 8.5), (8.5, 9.0), (9.0, 9.5)]
+    @test intervals(merge(data, (; duration=[1800.0, 3600.0, 3600.0]))) ==
+        [(8.0, 8.5), (8.5, 9.5), (9.5, 10.5)]
+    @test intervals(merge(data, (; step_duration=Minute.([30, 30, 60]),
+        radiation_timestamp=fill(:end, 3)))) ==
+        [(7.5, 8.0), (8.0, 8.5), (8.5, 9.5)]
+    @test intervals(merge(data, (; duration=fill(Minute(30), 3),
+        radiation_timestamp=fill(:center, 3)))) ==
+        [(7.75, 8.25), (8.25, 8.75), (9.25, 9.75)]
+end
+
 @testitem "Temporal inputs are strict only when astronomy needs them" tags=[:meteo, :fast, :temporal_resolution] begin
     options = ArchimedLight.LightOptions(turtle_sectors=6, all_in_turtle=false)
     explicit = (

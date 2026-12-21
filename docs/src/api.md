@@ -393,7 +393,7 @@ or `required` to make missing hardware, drivers, or packages fail the run.
 The explicit stage API is available as qualified, advanced API for debugging,
 research, and parity workflows. These calls may return stage containers such as
 `ArchimedLight.TurtleGrid` or `ArchimedLight.FirstOrderResult`, which are not
-exported in `0.1.x`. This block is schematic because it assumes all previous
+exported. This block is schematic because it assumes all previous
 stage inputs have already been prepared:
 
 ```julia
@@ -405,7 +405,6 @@ ArchimedLight.compute_scattering(scene, models, turtle, first, options)
 ArchimedLight.integrate_light(scene, models, first, scattering, options; meteo_row=row)
 ```
 
-These functions and stage containers are intentionally not exported in `0.1.x`.
 Prefer `run_light` for application code unless you need to inspect or replace
 individual pipeline stages.
 
@@ -428,6 +427,36 @@ series = run_light(sim, skies; step_duration_seconds=[900.0, 1800.0, 900.0])
 
 The result order matches `skies`, and the prepared scene and radiation cache
 are reused throughout the series.
+
+### Supplying a discretized sky
+
+To use an external sky model, pass an `ArchimedLight.TurtleGrid` and an
+`ArchimedLight.DirectionalFluxes` to `run_light`. For example, these inputs
+reproduce the light budget of the `SkyState` above and request a PAR-weighted
+direction for each receiver.
+
+```julia
+turtle = ArchimedLight.build_turtle(options, sky)
+fluxes = ArchimedLight.compute_directional_fluxes(sky, turtle, options)
+step = run_light(sim, turtle, fluxes; step_duration_seconds=1800.0, light_vector_nodes=:all)
+```
+
+Number the sectors from 1 in grid order and use the same IDs in the fluxes.
+Each `ArchimedLight.TurtleSector` points upwards in scene coordinates.
+The `:sky` weights are solid-angle shares that sum to 1. With
+`all_in_turtle=false`, an optional `:sun` sector comes last. The CPU
+radiation cache can reuse fixed sectors while the sun moves.
+
+Supply each sector's horizontal PAR and NIR irradiance in W m⁻², with its
+weight already included. The direction uses received PAR from the sky and
+sun. Geometric `sky_fraction` uses the solid-angle weights and excludes the sun.
+
+The returned `step.sky` summarizes the supplied fluxes. Its direct fraction
+is the explicit sun's share of total PAR and NIR irradiance. Sun angles are
+geographic. Without a separate sun, both angles are `NaN` and the summary
+counts all irradiance as diffuse.
+
+### Low-level cache functions
 
 The low-level cache functions are still available for advanced work, but their
 cache object layout is internal. This block is schematic and uses placeholders:

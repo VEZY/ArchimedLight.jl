@@ -624,11 +624,18 @@ function _with_inferred_datetime_durations(data)
     timestamps = getproperty(columns, time_name)
     length(timestamps) >= 2 || return data
     all(value -> value isa Dates.DateTime, timestamps) || return data
-    duration_periods = PlantMeteo.timesteps_durations(
-        Dates.DateTime[timestamps...];
-        verbose=false,
-    )
-    durations = Float64[Dates.toms(period) * 1.0e-3 for period in duration_periods]
+    # A previous gap need not be the duration of a start-labelled interval.
+    # Only a regular series gives us a common step for both end rows.
+    times = Dates.DateTime[t for t in timestamps]
+    interval = times[2] - times[1]
+    if interval <= Dates.Millisecond(0) ||
+       any(i -> times[i] - times[i-1] != interval, 3:length(times))
+        throw(ArgumentError(
+            "Cannot infer radiation intervals from irregular or non-increasing DateTime values. " *
+            "Supply a positive `duration` or `step_duration` for each row, or explicit interval bounds.",
+        ))
+    end
+    durations = fill(Dates.value(interval) * 1.0e-3, length(times))
     with_duration = merge(columns, (duration=durations,))
     return data isa PlantMeteo.TimeStepTable ?
            PlantMeteo.TimeStepTable(with_duration, getfield(data, :metadata)) :

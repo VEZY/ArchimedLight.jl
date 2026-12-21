@@ -250,6 +250,7 @@ struct SectorResponsesCache
     emitter_escaped_power_nir::DenseNodeMap{Float64}
     emitter_transfer::Union{Nothing,EmitterTransferResult}
     scattering_topology::Union{Nothing,ScatteringTopologyCache}
+    sky_visible_sum::Union{Nothing,Vector{Float64}}
 end
 
 function _dense_sector_response_storage(
@@ -300,6 +301,7 @@ end
 function _sector_responses_host_bytes(responses::SectorResponsesCache)
     dense = responses.dense
     return sizeof(responses.node_ids) +
+           (responses.sky_visible_sum === nothing ? 0 : _cache_vector_retained_bytes(responses.sky_visible_sum)) +
            sizeof(dense.projected_area_by_sector) +
            sizeof(dense.projected_area_active_indices) +
            sizeof(dense.projected_area_active_offsets) +
@@ -405,17 +407,11 @@ function _turtle_cache_key(turtle::TurtleGrid, options::LightOptions)
     h = hash((n_fixed, options.pixel_size, options.area_ratio))
     for s in turtle.sectors
         s.source == :sun && continue
+        # Caller-defined grids can differ even below a pixel. Exact keys
+        # also keep distinct solid-angle weights out of each other's cache.
         d = s.direction
-        h = hash(
-            (
-                round(d[1], digits=8),
-                round(d[2], digits=8),
-                round(d[3], digits=8),
-                round(s.weight, digits=12),
-                s.source,
-            ),
-            h,
-        )
+        direction = d isa _LightVector ? d : _LightVector(d)::_LightVector
+        h = hash((Tuple(direction), s.weight, s.source), h)
     end
     h
 end
@@ -449,12 +445,23 @@ function _build_sector_responses(
     scattering_scratch = options.scattering ? ScatteringStackScratch() : nothing
     opaque_ground = _prepared_opaque_ground_context(prepared)
     no_virtual_nodes = isempty(prepared.virtual_nodes)
+    # An opaque response with no one-sided ground filtering is already geometric.
+    sky_needs_opaque_reduction = options.include_sky_fraction &&
+        (opaque_ground !== nothing || _sky_has_transmitting_geometry(prepared))
+    sky_visible_sum = sky_needs_opaque_reduction ? zeros(Float64, length(geometry.node_ids)) : nothing
+    opaque_area = sky_needs_opaque_reduction ? similar(sky_visible_sum) : nothing
+    zero_transparency = sky_needs_opaque_reduction ? zeros(Float64, length(geometry.node_ids)) : nothing
 
     for i in 1:n
         sector = turtle.sectors[i]
         projection = _prepared_direction_projection(prepared, sector.direction, options)
         sector_area = _first_order_visible_area(prepared, projection,
             sector.direction, options, opaque_ground)
+        if sky_visible_sum !== nothing && sector.source == :sky
+            _opaque_sky_area!(opaque_area, prepared, projection, options, zero_transparency;
+                stacks_sorted=opaque_ground === nothing)
+            _accumulate_scaled!(sky_visible_sum, opaque_area, _sky_sector_weight(sector))
+        end
         _store_sector_area_and_active_indices!(
             projected_area_by_sector,
             projected_area_active_indices,
@@ -561,6 +568,7 @@ function _build_sector_responses(
         emitter_escaped_power_nir,
         emitter_transfer,
         scattering_topology,
+        sky_visible_sum,
     )
 end
 
@@ -569,29 +577,52 @@ function _build_sector_responses(scene::PlantGeom.SceneGeometry, models::LightMo
     return _build_sector_responses(prepared, scene, models, turtle, options)
 end
 
+# Both raster modes report horizontal projected area. The finite-scene
+# raster converts its ray-normal pixel area back to this basis internally.
+@inline function _sky_sector_weight(sector::TurtleSector)
+    dz = Float64(sector.direction[3])::Float64
+    return 2 * sector.weight * dz
+end
+
+function _sky_has_transmitting_geometry(prepared)
+    return any(eachindex(prepared.node_transparency_by_index)) do i
+        !prepared.virtual_node_mask[i] && !iszero(prepared.node_transparency_by_index[i])
+    end
+end
+
+function _opaque_sky_area!(area, prepared, projection, options, zero_transparency; stacks_sorted=false)
+    geometry = prepared.geometry
+    return _visible_area_from_projection_dense!(area, projection, options, geometry.plotbox,
+        prepared.virtual_node_mask, zero_transparency, geometry, stacks_sorted)
+end
+
+function _sky_fraction_by_node(scene, node_ids, visible_sum)
+    out = Dict{Int,Float64}()
+    sizehint!(out, length(node_ids))
+    @inbounds for (i, nid) in enumerate(node_ids)
+        area = _scene_area(scene, nid, 0.0)
+        out[nid] = area > 0.0 ? visible_sum[i] / area : 0.0
+    end
+    return out
+end
+
 function _sky_fraction_from_sector_responses(
     scene::PlantGeom.SceneGeometry,
     responses::SectorResponsesCache,
     turtle::TurtleGrid,
 )
-    sky_count = 0
-    visible_sum = zeros(Float64, length(responses.node_ids))
-    for (i, sector) in enumerate(turtle.sectors)
-        sector.source == :sun && continue
-        sky_count += 1
-        @inbounds for j in _sector_active_indices(responses, i)
-            pa = _sector_area_value(responses, i, j)
-            visible_sum[j] += pa
+    visible_sum = responses.sky_visible_sum
+    if visible_sum === nothing
+        visible_sum = zeros(Float64, length(responses.node_ids))
+        for (i, sector) in enumerate(turtle.sectors)
+            sector.source == :sky || continue
+            weight = _sky_sector_weight(sector)
+            @inbounds for j in _sector_active_indices(responses, i)
+                visible_sum[j] += weight * _sector_area_value(responses, i, j)
+            end
         end
     end
-
-    out = Dict{Int,Float64}()
-    @inbounds for i in eachindex(responses.node_ids)
-        nid = responses.node_ids[i]
-        area = _scene_area(scene, nid, 0.0)
-        out[nid] = area <= 0.0 || sky_count == 0 ? 0.0 : visible_sum[i] / sky_count / area
-    end
-    return out
+    return _sky_fraction_by_node(scene, responses.node_ids, visible_sum)
 end
 
 function _compute_sky_fraction(
@@ -602,15 +633,21 @@ function _compute_sky_fraction(
     prepared::Union{Nothing,PreparedInterceptionData}=nothing,
     responses_cache::Union{Nothing,SectorResponsesCache}=nothing,
 )
-    responses =
-        if responses_cache !== nothing
-            responses_cache
-        elseif prepared !== nothing
-            _build_sector_responses(prepared, scene, models, turtle, options)
-        else
-            _build_sector_responses(scene, models, turtle, options)
-        end
-    return _sky_fraction_from_sector_responses(scene, responses, turtle)
+    responses_cache === nothing ||
+        return _sky_fraction_from_sector_responses(scene, responses_cache, turtle)
+
+    prepared === nothing && (prepared = _prepare_interception_data(scene, models, options))
+    node_ids = prepared.geometry.node_ids
+    visible_sum = zeros(Float64, length(node_ids))
+    opaque_area = similar(visible_sum)
+    zero_transparency = zeros(Float64, length(node_ids))
+    for sector in turtle.sectors
+        sector.source == :sky || continue
+        projection = _prepared_direction_projection(prepared, sector.direction, options)
+        _opaque_sky_area!(opaque_area, prepared, projection, options, zero_transparency)
+        _accumulate_scaled!(visible_sum, opaque_area, _sky_sector_weight(sector))
+    end
+    return _sky_fraction_by_node(scene, node_ids, visible_sum)
 end
 
 function _combine_sector_responses(
@@ -1764,6 +1801,8 @@ end
 
 mutable struct LightSimulationCache
     scene::PlantGeom.SceneGeometry
+    scene_revision::Union{Nothing,Int}
+    scene_face2node::Vector{Int}
     models::LightModels
     options::LightOptions
     interception_backend::Any
@@ -2093,6 +2132,7 @@ function _summarysize_turtle_cache_entry_retained_bytes(entry::TurtleLightCacheE
         responses.emitter_escaped_power_nir,
         responses.emitter_transfer,
         responses.scattering_topology,
+        responses.sky_visible_sum,
         entry.sun_hits,
         entry.scattering_graph,
         entry.par_added_per_sector,
@@ -2244,6 +2284,8 @@ function prepare_light_cache(
     mode = _cache_mode_for(prepared, options, ib, limit)
     return LightSimulationCache(
         scene,
+        _light_scene_revision(scene),
+        scene.face2node,
         models,
         options,
         interception_backend,
@@ -2353,8 +2395,22 @@ function _drop_light_cache!(sim::LightSimulation)
     return sim
 end
 
+_light_scene_revision(scene) = scene.mtg === nothing ? nothing : PlantGeom.scene_version(scene)
+
 function _ensure_light_cache!(sim::LightSimulation)
-    sim.cache !== nothing && return sim.cache
+    cache = sim.cache
+    if cache !== nothing
+        # PlantGeom replaces the face map when rebuilding the merged mesh.
+        # A version bump alone can also mean that only the MTG was edited.
+        if cache.scene === sim.scene && cache.scene_face2node === sim.scene.face2node
+            cache.scene_revision == _light_scene_revision(sim.scene) && return cache
+            throw(ArgumentError(
+                "The scene MTG changed without a refreshed face map. " *
+                "Rebuild the scene geometry and call `update_scene!(sim, new_scene)` before running light.",
+            ))
+        end
+        _drop_light_cache!(sim)
+    end
     report = check_simulation(sim)
     if !isempty(report.errors)
         error(_validation_error_message(
@@ -3009,10 +3065,7 @@ function _update_sun_response!(
     unchanged = old_sun === nothing ? new_sun === nothing :
                 new_sun !== nothing &&
                 entry.turtle.sectors[old_sun].direction == turtle.sectors[new_sun].direction
-    if unchanged
-        entry.turtle = turtle
-        return false
-    end
+    unchanged && return false
 
     responses = entry.responses_cache
     geometry = responses.prepared.geometry
@@ -3046,7 +3099,15 @@ function _update_sun_response!(
     entry.nir_iterations_per_sector[slot] = 0
     entry.par_converged_per_sector[slot] = true
     entry.nir_converged_per_sector[slot] = true
-    entry.turtle = turtle
+    # The result exposes a mutable sector vector. Keep the cached grid
+    # private so an edit to a past result cannot mask a moving sun. Fixed
+    # sectors already belong to this entry. Only sunrise and sunset change
+    # the number of sectors used by the memory accounting below.
+    if old_sun === nothing || new_sun === nothing
+        entry.turtle = TurtleGrid(copy(turtle.sectors))
+    else
+        entry.turtle.sectors[old_sun] = turtle.sectors[new_sun]
+    end
     return true
 end
 
@@ -3761,6 +3822,34 @@ function _run_light_sky_cached(
     light_vector_nodes=nothing,
     use_full_response::Bool=(cache.mode != :topology_fallback),
 )
+    options = cache.options
+    _nir_interception_enabled_local(options) || (sky = _disable_nir_sky_local(sky))
+    turtle = build_turtle(options, sky)
+    fluxes = compute_directional_fluxes(sky, turtle, options)
+    return _run_light_turtle_cached(
+        cache,
+        sky,
+        turtle,
+        fluxes;
+        step_duration_seconds,
+        light_vector_nodes,
+        use_full_response,
+    )
+end
+
+# One light step from a turtle and its directional fluxes, shared by
+# `run_light(sim, ::SkyState)` and `run_light(sim, ::TurtleGrid, ::DirectionalFluxes)`.
+# Without a meteo row, `sky` only labels the result: the extra-band pass gives
+# every extra band zero irradiance and so never reads it.
+function _run_light_turtle_cached(
+    cache::LightSimulationCache,
+    sky::SkyState,
+    turtle::TurtleGrid,
+    fluxes::DirectionalFluxes;
+    step_duration_seconds::Real,
+    light_vector_nodes=nothing,
+    use_full_response::Bool=(cache.mode != :topology_fallback),
+)
     scene = cache.scene
     models = cache.models
     options = cache.options
@@ -3768,9 +3857,6 @@ function _run_light_sky_cached(
     directional = _directional_par(cache, light_vector_nodes)
     nir_interception = _nir_interception_enabled_local(options)
     nir_scattering = _nir_scattering_enabled_local(options) && nir_interception
-    nir_interception || (sky = _disable_nir_sky_local(sky))
-    turtle = build_turtle(options, sky)
-    fluxes = compute_directional_fluxes(sky, turtle, options)
 
     prepared = cache.prepared
     responses_cache = nothing
@@ -4008,6 +4094,168 @@ function run_light(sim::LightSimulation, sky::SkyState; step_duration_seconds=no
         step_duration_seconds=step_duration_seconds,
         use_full_response=_use_full_response_for_sim(sim, cache),
     )
+end
+
+"""
+    run_light(sim, turtle::ArchimedLight.TurtleGrid, fluxes::ArchimedLight.DirectionalFluxes;
+              step_duration_seconds, light_vector_nodes=nothing)
+
+Run one step with directions and irradiances supplied by a sky model. Using
+the grid and fluxes generated from a [`SkyState`](@ref) gives the same light
+budget as `run_light(sim, sky)`. When the CPU radiation cache is active,
+steps with the same sky sectors reuse their responses. Only the sun response
+is recomputed when the sun moves.
+
+Arguments:
+
+- `sim`: [`LightSimulation`](@ref) containing the scene, models, options, and
+  lazy cache.
+- `turtle`: the sky discretization, laid out as `ArchimedLight.build_turtle`
+  lays it out. Sector `i` has id `i`. Each direction is a ground-to-sky unit
+  vector in scene coordinates, with a positive vertical component. Sectors with
+  source `:sky` are fixed. Provide at least one. Their weights are shares of
+  the hemisphere's solid angle and sum to 1. An optional `:sun` sector comes
+  last and carries the direct beam. Its weight is unused. A sun sector
+  requires `all_in_turtle=false` in the options.
+- `fluxes`: PAR and NIR irradiance of each sector on a horizontal plane, in
+  `W m^-2`, with `fluxes.sector_ids` equal to the sector ids. If NIR
+  interception is disabled in the options, the NIR fluxes are ignored, as for
+  a `SkyState`.
+
+Keywords:
+
+- `step_duration_seconds`: duration of the step in seconds. This is required
+  for energy integration.
+- `light_vector_nodes` selects organ types, geometry IDs or `:all` on either
+  raster backend. The mean direction uses the incident PAR power from each
+  sector, including the sun. Supply PAR fluxes with the sector weights
+  already applied. The default skips this calculation.
+
+The simulation copies the input sectors and fluxes. The returned `sky` is a
+summary for display. It sums PAR and NIR irradiance and reports the explicit
+sun's share of total shortwave irradiance as the direct fraction. Sun angles
+are geographic. Without a sun sector both angles are `NaN` and all flux is
+reported as diffuse. With `include_sky_fraction=true`, geometric visibility
+uses the solid-angle weights of the sky sectors and excludes the sun.
+
+# Examples
+
+```julia
+turtle = ArchimedLight.build_turtle(options, sky)
+fluxes = ArchimedLight.compute_directional_fluxes(sky, turtle, options)
+step = run_light(sim, turtle, fluxes; step_duration_seconds=1800.0)
+```
+"""
+function run_light(
+    sim::LightSimulation,
+    turtle::TurtleGrid,
+    fluxes::DirectionalFluxes;
+    step_duration_seconds=nothing,
+    light_vector_nodes=nothing,
+)
+    step_duration_seconds === nothing && throw(ArgumentError(
+        "run_light(sim, turtle, fluxes) requires `step_duration_seconds`, for example " *
+        "`run_light(sim, turtle, fluxes; step_duration_seconds=1800.0)`.",
+    ))
+    duration = _duration_seconds_strict(
+        step_duration_seconds;
+        field_name="step_duration_seconds",
+    )
+    cache = _ensure_light_cache!(sim)
+    turtle, fluxes = _checked_turtle_and_fluxes(turtle, fluxes, cache.options)
+    return _run_light_turtle_cached(
+        cache,
+        _sky_state_summary(turtle, fluxes, cache.options),
+        turtle,
+        fluxes;
+        step_duration_seconds=duration,
+        light_vector_nodes,
+        use_full_response=_use_full_response_for_sim(sim, cache),
+    )
+end
+
+# Validate a turtle and its fluxes given by the user, and return copies laid out
+# as `build_turtle` and `compute_directional_fluxes` lay out their own.
+#
+# The radiation cache relies on this layout without checking it: it matches
+# fluxes to sector responses by position, keeps the sun's response in a slot
+# after the fixed sectors (reserved only when `all_in_turtle` is false), and
+# reuses the fixed geometry. Copy directions to immutable vectors so that the
+# result and the private cache can safely share individual sectors.
+function _checked_turtle_and_fluxes(
+    turtle::TurtleGrid,
+    fluxes::DirectionalFluxes,
+    options::LightOptions,
+)
+    sectors = turtle.sectors
+    n = length(sectors)
+    n > 0 || throw(ArgumentError("The turtle has no sectors."))
+    (length(fluxes.sector_ids) == n && length(fluxes.par) == n && length(fluxes.nir) == n) ||
+        throw(ArgumentError(
+            "The fluxes have $(length(fluxes.sector_ids)) sector ids, " *
+            "$(length(fluxes.par)) PAR values and $(length(fluxes.nir)) NIR values, " *
+            "but the turtle has $n sectors.",
+        ))
+    checked = Vector{TurtleSector}(undef, n)
+    n_sky = 0
+    sky_weight = 0.0
+    for (i, sector) in enumerate(sectors)
+        sector.id == i || throw(ArgumentError(
+            "Turtle sector $i has id $(sector.id): sector ids must be 1, 2, ..., n in order.",
+        ))
+        fluxes.sector_ids[i] == i || throw(ArgumentError(
+            "`fluxes.sector_ids[$i]` is $(fluxes.sector_ids[i]), but the turtle sector " *
+            "at that position has id $i.",
+        ))
+        if sector.source == :sky
+            n_sky += 1
+            sky_weight += sector.weight
+        elseif sector.source == :sun
+            i == n || throw(ArgumentError(
+                "The sun sector must be the last turtle sector; found it at position $i of $n.",
+            ))
+            options.all_in_turtle && throw(ArgumentError(
+                "The turtle has a sun sector, but the options set `all_in_turtle=true`. " *
+                "Either set `all_in_turtle=false`, or put the direct beam into the fluxes " *
+                "of the sky sectors and drop the sun sector.",
+            ))
+        else
+            throw(ArgumentError(
+                "Turtle sector $i has source $(repr(sector.source)); expected :sky or :sun.",
+            ))
+        end
+        (length(sector.direction) == 3 && all(c -> c isa Real, sector.direction)) ||
+            throw(ArgumentError(
+                "Turtle sector $i has direction $(repr(sector.direction)); expected three " *
+                "real components.",
+            ))
+        direction = StaticArrays.SVector{3,Float64}(sector.direction)
+        (all(isfinite, direction) && abs(norm(direction) - 1.0) <= 1e-6 && direction[3] > 0.0) ||
+            throw(ArgumentError(
+                "Turtle sector $i has direction $(Tuple(direction)); directions must be " *
+                "ground-to-sky unit vectors with a positive vertical component.",
+            ))
+        (isfinite(sector.weight) && sector.weight >= 0.0) || throw(ArgumentError(
+            "Turtle sector $i has weight $(sector.weight); weights must be finite and " *
+            "non-negative.",
+        ))
+        (isfinite(fluxes.par[i]) && fluxes.par[i] >= 0.0 &&
+         isfinite(fluxes.nir[i]) && fluxes.nir[i] >= 0.0) || throw(ArgumentError(
+            "Sector $i has fluxes PAR = $(fluxes.par[i]) and NIR = $(fluxes.nir[i]); " *
+            "fluxes must be finite and non-negative.",
+        ))
+        checked[i] = TurtleSector(i, direction, sector.weight, sector.source)
+    end
+    n_sky > 0 || throw(ArgumentError(
+        "The turtle has no sky sectors. Scattering and the radiation cache use the sky " *
+        "sectors as fixed directions, so at least one is needed, even if its flux is zero.",
+    ))
+    abs(sky_weight - 1.0) <= 1e-6 || throw(ArgumentError(
+        "The weights of the sky sectors add up to $sky_weight. They are shares of the " *
+        "hemisphere's solid angle and must add up to 1.",
+    ))
+    nir = _nir_interception_enabled_local(options) ? copy(fluxes.nir) : zeros(Float64, n)
+    return TurtleGrid(checked), DirectionalFluxes(collect(1:n), copy(fluxes.par), nir)
 end
 
 function _sky_series_durations(skies::AbstractVector{<:SkyState}, step_duration_seconds)

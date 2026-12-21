@@ -10,9 +10,24 @@
 - Request `light_vector` on selected receivers in CPU and GPU raster simulations.
   The vector averages visible sun and sky directions weighted by incident
   PAR power. Existing simulations skip this calculation by default.
+- Run a light step from a sky that is already discretized into a turtle and its
+  directional fluxes with `run_light(sim, turtle, fluxes; step_duration_seconds)`,
+  so that sky models other than `compute_sky` can use the simulation's
+  radiation cache. With the turtle and fluxes that `run_light(sim, sky)` builds
+  itself, both give the same light budget.
 
 ### Changed
 
+- `sky_fraction` represents isotropic longwave visibility of the upper
+  hemisphere. It uses solid-angle weights and opaque occlusion, including
+  at night. Recompute saved sky factors before comparing results across
+  versions. Use `light_vector` for the direction of transmitted sky PAR.
+- Supply durations or explicit interval bounds for irregular weather
+  series. A regular, strictly increasing series of DateTime values still
+  supports automatic duration inference.
+- Light simulations refresh prepared geometry when the scene's face map
+  is replaced. After editing a tree in place, rebuild the geometry and call
+  `update_scene!` before simulating again.
 - RasterGPU reuses first-order projections for scattering and transfers fewer
   intermediate arrays to the host. Projection kernels share a parameter
   block so the top-hit path fits Metal's argument limit.

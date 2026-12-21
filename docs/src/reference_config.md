@@ -301,6 +301,15 @@ cache for each sun position. Changing the scene, optical models, or numerical
 options through `update_scene!`, `update_models!`, or `update_options!` rebuilds
 the cache.
 
+After `PlantGeom.add_ground!(scene; ...)`, the next `run_light(sim, row)`
+detects the replaced face map and rebuilds the prepared data once. The check
+compares the face map by identity and reads the scene revision, without
+scanning triangles. A revision change alone can indicate an MTG edit with
+outdated geometry. In this case, rebuild the scene geometry and pass it to
+`update_scene!(sim, new_scene)` before running again. Direct in-place edits to
+vertices or attributes can leave both checks unchanged. Explicitly refresh
+the geometry and use `update_scene!` after such edits.
+
 The main effect is therefore still on runtime, not on physics, but the optimization is now stronger than a simple first-order shortcut. It is especially useful for long series on an unchanged scene and for manual simulation loops where you run a few steps, pause, inspect or grow the scene, and then explicitly rebuild the cache when geometry or optics change.
 
 Large scenes are handled with a tiered policy. If the full-response cache is small enough, it stays in memory. If not, the runtime falls back to a bounded partial cache, and if even that is not appropriate it falls back to the prepared topology path instead of allocating an unbounded cache.
@@ -320,7 +329,7 @@ when `opf_variables` reuses the same YAML anchor as `component_variables`.
 
 This output is useful for coupled models such as PlantBiophysics that need a sky-view fraction on each MTG object. When requested, `read_options` sets `LightOptions.include_sky_fraction=true`, and `attach_light_step!` / `attach_light_series!` can export it back to the MTG with `fields=[:sky_fraction]`.
 
-The calculation reuses the same directional visible-area machinery as the light interception code. Because it is an additional output and not needed for the core light budget, it is not stored unless the output variable is requested or `LightOptions(include_sky_fraction=true)` is constructed directly in Julia.
+See [Longwave sky-view factor](outputs.md#longwave-sky-view-factor) for the two-face convention, raw turtle quadrature, and export behavior.
 
 ### `cache_pixel_table`
 
