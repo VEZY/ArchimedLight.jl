@@ -13,6 +13,45 @@ branch with `release_validation=true`. A separate `media_validation=true`
 dispatch generates documentation media for visual review. Neither dispatch
 replaces that review or the comparison benchmark against the previous revision.
 
+## Preparing the 0.4 candidate
+
+Keep the five changes together for qualification. Geometry invalidation affects
+the scene IDs used for selective outputs. A supplied sky also shares the
+radiation cache with the ordinary sky route. Before registering a candidate,
+record the results of the following checks on the same revision.
+
+- Run the default suite with PlantGeom 0.21. Repeat the scene lifecycle,
+  output, sky and prescribed-flux tests with PlantGeom 0.20 in a separate
+  environment. The package supports both series.
+- Follow the [hardware validation instructions](docs/src/gpu_backends.md).
+  Require a real Metal device for the Apple run. Check CUDA separately on
+  NVIDIA hardware. Compare identical scenes with both caches disabled and
+  report the selected backend, warm step time and host allocations. Use the
+  [plate and coffee benchmarks](benchmark/README.md) with the direction
+  disabled, on selected organs and on all receivers.
+- Check that a moving explicit sun changes the PAR moment while the
+  longwave sky view remains fixed. For the latter, use the opaque geometric
+  tests in `test/finite-projection-test.jl`. Historical Java `sky_fraction`
+  values describe a different quantity. Keep the remaining radiative
+  comparisons and tolerances unchanged.
+- Replay the three zenith cases on the previous release and the candidate
+  with the published fixture archive. The archived values predate the pole
+  correction in `8722ff0e`. Record differences for `test-compare-sky46`,
+  `test-hitcount2` and `test-links-sensor-plates2`. Validate any corrected
+  reference separately and preserve its hashes. Qualify the fixture suite
+  and both regression profiles against the intended reference before
+  updating the artifact binding.
+- After the last change under `src/`, [rebuild the voxel demo](docs/voxel_wasm/README.md)
+  and compare the emitted Wasm against the public Julia solver for all
+  144 cases. Export only after the comparison succeeds. Check the published
+  receipt with `node docs/voxel_wasm/check_published.mjs`, then build the
+  documentation and check both interactive examples.
+
+For the user-facing migration, see the [sky-view definition](docs/src/outputs.md)
+and [weather interval rules](docs/src/reference_meteo.md). Check a downstream
+growth simulation with per-organ outputs and an energy balance using the
+geometric sky factor before releasing.
+
 ## v0.2.0 dependency migration
 
 Use registered PlantGeom 0.20, PlantMeteo 0.9, MultiScaleTreeGraph 0.16, and

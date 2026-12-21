@@ -3127,11 +3127,16 @@ function _get_turtle_cache_entry!(
             # the turtle metadata from n sky sectors to n + 1 sectors. Measure
             # only those changes, rather than walking the fixed graph/cache on
             # every new sun position.
-            turtle_delta = if _uses_plain_cache_accounting(entry)
-                sizeof(turtle.sectors) - sizeof(old_turtle.sectors) +
-                _CACHE_TURTLE_SECTOR_BYTES * (length(turtle.sectors) - length(old_turtle.sectors))
+            # A caller's vector can have spare capacity. Measure the copy
+            # owned by the entry, and skip the walk for an in-place sun move.
+            current_turtle = entry.turtle
+            turtle_delta = if current_turtle === old_turtle
+                0
+            elseif _uses_plain_cache_accounting(entry)
+                sizeof(current_turtle.sectors) - sizeof(old_turtle.sectors) +
+                _CACHE_TURTLE_SECTOR_BYTES * (length(current_turtle.sectors) - length(old_turtle.sectors))
             else
-                Base.summarysize(turtle) - Base.summarysize(old_turtle)
+                Base.summarysize(current_turtle) - Base.summarysize(old_turtle)
             end
             released_bytes = (old_par_sun === nothing ? 0 : Base.summarysize(old_par_sun)) +
                              (old_nir_sun === nothing ? 0 : Base.summarysize(old_nir_sun))
