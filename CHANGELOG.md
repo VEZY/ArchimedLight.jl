@@ -14,6 +14,10 @@
   RasterGPU. The device checks each slope before aggregating by soil patch.
 - Select a raster backend with `interception_backend=:auto` and inspect
   `requested_backend`, `resolved_backend` and `device` with `cache_summary(sim)`.
+  On Metal, automatic selection also considers finite meshes starting at
+  60,000 faces, subject to a projected grid and memory check. The CPU
+  remains the default. Reuse coordinate buffers for each finite projection
+  and skip the redundant upload of world coordinates.
 - Run a light step from a sky that is already discretized into a turtle and its
   directional fluxes with `run_light(sim, turtle, fluxes; step_duration_seconds)`,
   so that sky models other than `compute_sky` can use the simulation's
@@ -46,6 +50,12 @@
 - Count visible pixels before applying the area correction on the GPU.
   Large illuminated surfaces retain their incident power at fine resolutions.
   First-order runs without scattering skip the transfer graph buffers.
+
+### Fixed
+
+- Break equal-depth ties in the original face order on the GPU, including
+  meshes that interleave faces from different components. Count sky pixels
+  as integers before scaling to retain contributions beyond 2^24 hits.
 
 ### Dependencies
 

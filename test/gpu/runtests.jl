@@ -136,6 +136,17 @@ end
             atomic_support = KernelAbstractions.supports_atomics(backend)
             if atomic_support
                 @test atomic_support
+                @test ArchimedLight._auto_finite_device(backend)
+                # The selector reads only the face count and the mesh extent.
+                selector_scene = (face2node=Base.OneTo(60_000), merged_mesh=_emitter_plate_mesh(0f0))
+                opts = ArchimedLight.LightOptions(toricity=false, scattering=false,
+                    pixel_size=0.01, cache_pixel_table=false)
+                pick(o) = ArchimedLight._resolve_interception_backend(:auto, selector_scene, o)
+                @test pick(opts) isa ArchimedLight.RasterGPUBackend
+                fine = ArchimedLight.LightOptions(opts; pixel_size=0.0001)
+                @test pick(fine) isa ArchimedLight.RasterCPUBackend
+                @test ArchimedLight._resolve_interception_backend(:raster_gpu, selector_scene, fine) isa
+                    ArchimedLight.RasterGPUBackend
                 @test ArchimedLight.RasterGPUBackend().config.backend == backend
                 test_raster_light_vectors(backend)
                 test_opaque_gpu(backend)

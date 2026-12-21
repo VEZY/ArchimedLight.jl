@@ -4126,7 +4126,7 @@ end
 
 Run one step with directions and irradiances supplied by a sky model. Using
 the grid and fluxes generated from a [`SkyState`](@ref) gives the same light
-budget as `run_light(sim, sky)`. When the CPU radiation cache is active,
+budget as `run_light(sim, sky)`. When the radiation cache is active,
 steps with the same sky sectors reuse their responses. Only the sun response
 is recomputed when the sun moves.
 

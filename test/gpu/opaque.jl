@@ -147,6 +147,72 @@ function test_opaque_gpu(device)
         end
     end
 
+    @testset "Coplanar hits retain source order across interleaved components" begin
+        square(x) = quad([(x, 0.25, 0.), (x + 0.25, 0.25, 0.),
+                          (x + 0.25, 0.5, 0.), (x, 0.5, 0.)])
+        scene = PG.make_scene(domain=(0., 0., 1., 1.)) do b
+            PG.add_object!(b, merge([square(0.125), square(0.625)]); group="screen", type="Receiver", id=1)
+            PG.add_object!(b, square(0.625); group="screen", type="Receiver", id=2)
+        end
+        setup = AL.models_for("screen" => ("Receiver" => AL.translucent(par=0., nir=0.),))
+        zenith = AL.TurtleGrid([AL.TurtleSector(1, (0., 0., 1.), 1., :sky)])
+        base = AL.LightOptions(opts; scattering=false, toricity=true, pixel_size=0.03125)
+        grouped = AL.LightSimulation(scene, setup; options=AL.LightOptions(base; include_sky_fraction=false),
+            interception_backend=backend(:auto))
+        AL.run_light(grouped, zenith, flux; step_duration_seconds=60.)
+        data = grouped.cache.rastergpu_data
+        @test !data.sort_by_face
+        @test data.sky_counts_dev === data.sky_area_dev === nothing
+
+        # The second component precedes the first on the right square only.
+        order = [1, 2, 5, 6, 3, 4]
+        faces = GB.faces(scene.merged_mesh)
+        faces[:] = faces[order]
+        scene.face2node[:] = scene.face2node[order]
+        for scattering in (false, true)
+            options = AL.LightOptions(base; scattering)
+            cpu = AL.LightSimulation(scene, setup; options)
+            expected = AL.run_light(cpu, zenith, flux; step_duration_seconds=60.)
+            @test all(==(6.25), values(expected.first_order.incident_power.par))
+            for tile in (1, 2)
+                ib = AL.RasterGPUBackend(; backend=device, tile_size=tile, top_hit_tile_size=tile,
+                    max_hits_per_pixel=8, tile_face_capacity=16, top_hit_tile_face_capacity=16)
+                gpu = AL.LightSimulation(scene, setup; options, interception_backend=ib)
+                actual = AL.run_light(gpu, zenith, flux; step_duration_seconds=60.)
+                @test actual.first_order.hits_per_node == expected.first_order.hits_per_node
+                @test eltype(gpu.cache.rastergpu_data.sky_counts_dev) === Int32
+                @test actual.first_order.incident_power.par == expected.first_order.incident_power.par
+                @test actual.sky_fraction == expected.sky_fraction
+            end
+        end
+    end
+
+    @testset "Fused bins restore hidden tokens and count sky beyond 2^24 hits" begin
+        # Exercise the fused GPU path even on KA.CPU. In both pixels faces 3
+        # and 2 tie, followed by face 4. The visible node is 2. Scattering
+        # must still see both hidden nodes in the correct order (1, 3).
+        KA = KernelAbstractions
+        upload(v) = copyto!(KA.allocate(device, eltype(v), length(v)), v)
+        params = AL.RasterGPUProjectionParams(0f0, 0f0, 1f0, 0f0, 0f0, 1f0, 1f0, 1f0,
+            2, 1, 2, 1, 1, 3, true, false, 3, 3, true, true)
+        tokens = upload(Int32[3, 3, 2, 2, 4, 4])
+        heights = upload(reinterpret.(Int32, Float32[1, 1, 1, 1, 0, 0]))
+        visible = upload(zeros(Int32, 3))
+        edges = upload(zeros(Int32, 9))
+        # Seed the counter instead of allocating millions of pixels.
+        sky = upload(Int32[0, 2^24, 0])
+        reduce_bins! = AL._rastergpu_reduce_bins_kernel!(device, 64)
+        reduce_bins!(upload(zeros(Int32, 2)), upload(Int32[0]), visible, edges,
+            upload(Int32[3, 3]), tokens, heights, upload(Int32[1, 2, 1, 3]),
+            upload(fill(false, 3)), upload(fill(false, 3)), upload(zeros(Float32, 3)),
+            sky, params, Val(false); ndrange=2)
+        KA.synchronize(device)
+        @test Array(tokens) == [2, 2, 1, 1, 3, 3]
+        @test Array(visible) == [0, 2, 0]
+        @test Array(edges) == [0, 2, 2, 2, 0, 0, 2, 0, 0]
+        @test Array(sky) == [0, 2^24 + 2, 0]
+    end
+
     @testset "Periodic raster keeps a negative upper edge across tiles" begin
         # The unwrapped triangle spans (0,-4), (2,-2), (0,-2) in pixels.
         # The CPU scanline rule includes j=-2, the first row of a new tile.

@@ -290,7 +290,7 @@ This is worthwhile when many time steps are simulated on the same scene.
 
 `cache_radiation` exists because, for a fixed scene and a fixed directional discretization, the expensive part of the first-order computation is often the directional response itself rather than the meteo-dependent weighting of those responses. In a time series, many rows may reuse the same turtle structure and the same geometric projections, so it is wasteful to rebuild them every time.
 
-When this option is enabled, `run_light(sim, meteo)` and repeated `run_light(sim, row)` calls reuse unit directional responses across meteo rows. In the raster CPU path, that cache stores the first-order response and, when scattering is enabled, the scattered added-light response as well. The time-step results are then reconstructed by weighting those cached unit responses with the true directional fluxes of each row.
+When this option is enabled, `run_light(sim, meteo)` and repeated `run_light(sim, row)` calls reuse unit directional responses across meteo rows. On both raster backends, that cache stores the first-order response and, when scattering is enabled, the scattered added-light response as well. The time-step results are then reconstructed by weighting those cached unit responses with the true directional fluxes of each row.
 
 With `all_in_turtle=false`, the diffuse directions and their unit responses stay
 cached when the explicit sun moves. Only the current solar direction is

@@ -41,7 +41,23 @@ Pass a selector to `interception_backend` in `LightSimulation` or
 | `:raster_cpu` | Run the CPU reference implementation. This is the default. |
 | `:raster_gpu` | Require a functional device with atomic support from a loaded Metal or CUDA package. Raise an error if neither qualifies. |
 | `:ka_cpu` | Run the KernelAbstractions kernels on `KernelAbstractions.CPU()` for portable tests. |
-| `:auto` | Consider a GPU for periodic scenes with at least 100,000 faces and scattering disabled. Use the CPU reference otherwise or when a suitable GPU is unavailable. |
+| `:auto` | Consider a GPU at 100,000 faces for periodic scenes or Metal at 60,000 faces for finite scenes. Otherwise use the CPU reference. |
+
+Automatic selection keeps the CPU for scattering, the on-disk pixel cache
+(`cache_pixel_table`) and the `debug_drop_leading_hit` diagnostic. The latter
+two settings apply only to the CPU rasterizer. Select `:raster_cpu` when
+you need them. The radiation cache works with both rasterizers.
+
+The finite threshold includes the cost of the first solve on a new mesh.
+On an M3 Max at 2 mm with seven directions, the CPU was faster at 41,388
+faces and Metal was faster at 59,948 faces on subsampled coffee plants.
+For a conservative estimate of the largest projection, the selector divides
+the mesh bounding-box diagonal by the pixel size, rounds up, then adds three
+pixels. It keeps the CPU if that side exceeds 1,024 pixels, if the square
+would exceed five pixels per face or have more than 16 faces per pixel,
+or if the estimated temporary storage exceeds the available Metal budget.
+Use `cache_summary(sim).device` after the first step to check the choice.
+Rebuilding a simulation after a scene change reevaluates the choice.
 
 `:auto` uses a size heuristic. It does not time the scene or guarantee a
 speedup. When it selects a GPU, it allows 64 hits per pixel and 128 faces per

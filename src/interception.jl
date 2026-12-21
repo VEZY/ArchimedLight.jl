@@ -194,6 +194,7 @@ mutable struct RasterGPUSceneData{P,EI,OP,B,VX,VY,VZ,F,N,T,M,I,C,S,H,O,G,A,SA,D,
     face_j_dev::F
     face_k_dev::F
     face2node_index_dev::N
+    sort_by_face::Bool
     node_transparency_dev::T
     virtual_node_mask_dev::M
     pavement_node_mask_dev::M
@@ -207,6 +208,7 @@ mutable struct RasterGPUSceneData{P,EI,OP,B,VX,VY,VZ,F,N,T,M,I,C,S,H,O,G,A,SA,D,
     projected_mesh_area_dev::A
     projected_pixels_area_dev::A
     sector_area_dev::SA
+    sky_counts_dev::Union{Nothing,C}
     sky_area_dev::Union{Nothing,SA}
     dense_edge_counts_dev::D
     edge_keys_dev::K
@@ -265,6 +267,7 @@ struct RasterGPUProjectionParams
     max_hits::Int
     n_nodes::Int
     accumulate_dense_edges::Bool
+    sort_by_face::Bool
 end
 const RASTERGPU_FUSED_DENSE_MAX_HITS = 128
 _rastergpu_fused_dense_supported(config::RasterGPUBackendConfig) =
@@ -2549,7 +2552,7 @@ KernelAbstractions.@kernel function _rastergpu_clear_direction_kernel!(
     projected_mesh_area,
     projected_pixels_area,
     sector_area,
-    sky_area,
+    sky_counts,
     n_pixels::Int,
     n_nodes::Int,
 )
@@ -2567,7 +2570,7 @@ KernelAbstractions.@kernel function _rastergpu_clear_direction_kernel!(
         if idx <= n_nodes
             node_counts[idx] = Int32(0)
             sector_area[idx] = 0.0f0
-            sky_area === nothing || (sky_area[idx] = 0.0f0)
+            sky_counts === nothing || (sky_counts[idx] = Int32(0))
         end
     end
 end
@@ -2787,7 +2790,7 @@ KernelAbstractions.@kernel function _rastergpu_bin_faces_to_covered_pixel_tiles_
                                     # Adjacent GPU lanes read adjacent pixels at each depth.
                                     pos = tile_idx + (slot - 1) * nx * ny
                                     z = (z0 - slope_x * Float32(i - i_min)) - slope_y * Float32(j - j_min)
-                                    tile_faces[pos] = Int32(node_idx)
+                                    tile_faces[pos] = Int32(params.sort_by_face ? fi : node_idx)
                                     tile_unwrapped_i[pos] = reinterpret(Int32, clamp(z, Float32(k_min), Float32(k_max)))
                                     hits_in_canvas += Int32(1)
                                 end
@@ -2915,10 +2918,8 @@ KernelAbstractions.@kernel function _rastergpu_project_tile_bins_kernel!(
                             slot = Int(new_count)
                             if slot <= max_hits
                                 stack_idx = (pixel_idx - 1) * max_hits + slot
-                                # Preserve face order for coplanar hits. Ground tokens
-                                # are numbered after all regular nodes, regardless of
-                                # the order in which the source triangles occur.
-                                nodes[stack_idx] = UInt32(facets === nothing ? node_idx : fi)
+                                # Map source faces back to node or facet tokens after sorting.
+                                nodes[stack_idx] = UInt32(params.sort_by_face ? fi : node_idx)
                                 heights[stack_idx] = zpix
                             else
                                 _rastergpu_flag_overflow!(overflow)
@@ -2947,7 +2948,7 @@ KernelAbstractions.@kernel function _rastergpu_project_tile_bins_top_hit_kernel!
     face_j,
     face_k,
     face2node_index,
-    sky_area,
+    sky_counts,
     params::RasterGPUProjectionParams,
 )
     work_idx = @index(Global, Linear)
@@ -2961,7 +2962,7 @@ KernelAbstractions.@kernel function _rastergpu_project_tile_bins_top_hit_kernel!
         local_j = fld(local_idx, tile_size)
         found_top = false
         top_height = -typemax(Float32)
-        top_node = 0
+        top_face = 0
 
         candidate_count = Int(tile_counts[tile_idx])
         candidate_count > tile_face_capacity && (candidate_count = tile_face_capacity)
@@ -3036,10 +3037,10 @@ KernelAbstractions.@kernel function _rastergpu_project_tile_bins_top_hit_kernel!
                         end
 
                         if toricity || ((0 <= ii) && (ii < nx) && (0 <= jj) && (jj < ny))
-                            if !found_top || zpix > top_height || (zpix == top_height && node_idx < top_node)
+                            if !found_top || zpix > top_height || (zpix == top_height && fi < top_face)
                                 found_top = true
                                 top_height = zpix
-                                top_node = node_idx
+                                top_face = fi
                             end
                             @atomic :monotonic node_counts[node_idx] += Int32(1)
                         end
@@ -3049,8 +3050,9 @@ KernelAbstractions.@kernel function _rastergpu_project_tile_bins_top_hit_kernel!
         end
 
         if found_top
-            if sky_area !== nothing
-                @atomic :monotonic sky_area[top_node] += 1.0f0
+            top_node = Int(face2node_index[top_face])
+            if sky_counts !== nothing
+                @atomic :monotonic sky_counts[top_node] += Int32(1)
             end
             @atomic :monotonic visible_counts[top_node] += Int32(1)
         end
@@ -3075,7 +3077,7 @@ KernelAbstractions.@kernel function _rastergpu_sort_and_reduce_kernel!(
     facets,
     duplicates,
     world_direction,
-    sky_area,
+    sky_counts,
     face_tokens,
 )
     pixel_idx = @index(Global, Linear)
@@ -3109,13 +3111,13 @@ KernelAbstractions.@kernel function _rastergpu_sort_and_reduce_kernel!(
 
             # Geometric sky view includes virtual sensors and stops at
             # the first physical obstacle, regardless of transmission or side.
-            sky_active = sky_area !== nothing
+            sky_active = sky_counts !== nothing
             for h in 1:n_hits
                 token = Int(nodes[stack_base+h])
                 node_idx = _rastergpu_parent(facets, token, n_nodes)
                 virtual = virtual_node_mask[node_idx]
-                if sky_area !== nothing && sky_active
-                    @atomic :monotonic sky_area[node_idx] += 1.0f0
+                if sky_counts !== nothing && sky_active
+                    @atomic :monotonic sky_counts[node_idx] += Int32(1)
                     sky_active = virtual
                 end
                 if facets !== nothing && token > n_nodes
@@ -3146,8 +3148,8 @@ end
 # double as the sorted stack, without a fixed private array per thread.
 KernelAbstractions.@kernel function _rastergpu_reduce_bins_kernel!(
     counts, overflow, visible_counts, dense_edge_counts,
-    tile_counts, nodes, heights, virtual_node_mask, pavement_node_mask,
-    node_transparency, sky_area, params::RasterGPUProjectionParams, top_only::Val{Top},
+    tile_counts, nodes, heights, face_tokens, virtual_node_mask, pavement_node_mask,
+    node_transparency, sky_counts, params::RasterGPUProjectionParams, top_only::Val{Top},
 ) where {Top}
     pixel = @index(Global, Linear)
     @inbounds begin
@@ -3183,15 +3185,23 @@ KernelAbstractions.@kernel function _rastergpu_reduce_bins_kernel!(
                     nodes[pos] = node
                 end
             end
+            # Restore every token before visibility can stop at an opaque
+            # hit. The fused scattering pass still needs the entire stack.
+            if face_tokens !== nothing
+                for h in 1:n_hits
+                    pos = pixel + (h - 1) * stride
+                    nodes[pos] = face_tokens[Int(nodes[pos])]
+                end
+            end
             if n_hits > 0
                 area_active = true
-                sky_active = sky_area !== nothing
+                sky_active = sky_counts !== nothing
                 for h in 1:n_hits
                     node_idx = Int(nodes[pixel + (h - 1) * stride])
                     1 <= node_idx <= n_nodes || continue
                     area_active || break
-                    if sky_area !== nothing && sky_active
-                        @atomic :monotonic sky_area[node_idx] += 1.0f0
+                    if sky_counts !== nothing && sky_active
+                        @atomic :monotonic sky_counts[node_idx] += Int32(1)
                         sky_active = virtual_node_mask[node_idx]
                     end
 
@@ -4954,6 +4964,9 @@ function _rastergpu_scene_data(
         face_j_dev,
         face_k_dev,
         face2node_index_dev,
+        # The CPU raster visits faces in source order and uses a stable depth
+        # sort. Node indices give the same order only for grouped faces.
+        ground !== nothing || !issorted(face2node_index),
         node_transparency_dev,
         virtual_node_mask_dev,
         pavement_node_mask_dev,
@@ -4967,6 +4980,7 @@ function _rastergpu_scene_data(
         projected_mesh_area_dev,
         projected_pixels_area_dev,
         sector_area_dev,
+        nothing,
         nothing,
         dense_edge_counts_dev,
         edge_keys_dev,
@@ -5004,7 +5018,7 @@ function _rastergpu_scene_data(
     )
 end
 
-function _rastergpu_clear_direction!(data::RasterGPUSceneData, sky_area=nothing)
+function _rastergpu_clear_direction!(data::RasterGPUSceneData, sky_counts=nothing)
     geometry = data.prepared.geometry
     # Clear capacity, including padding left by a larger preceding direction.
     n_pixels = length(data.counts_dev)
@@ -5020,7 +5034,7 @@ function _rastergpu_clear_direction!(data::RasterGPUSceneData, sky_area=nothing)
         data.projected_mesh_area_dev,
         data.projected_pixels_area_dev,
         data.sector_area_dev,
-        sky_area,
+        sky_counts,
         n_pixels,
         n_nodes;
         ndrange=ndrange,
@@ -5140,7 +5154,7 @@ end
 # Reduce integer coverage before scaling. Summing a small Float32 pixel
 # area once per hit loses significant power on large, well-lit surfaces.
 KernelAbstractions.@kernel function _rastergpu_scale_coverage_kernel!(
-    area, visible, sky, mesh, pixels, virtual, transparency, facets, pixel_area, area_ratio,
+    area, visible, sky_counts, sky, mesh, pixels, virtual, transparency, facets, pixel_area, area_ratio,
 )
     token = @index(Global, Linear)
     @inbounds begin
@@ -5149,7 +5163,7 @@ KernelAbstractions.@kernel function _rastergpu_scale_coverage_kernel!(
         if count > 0 || (sky !== nothing && token <= n_nodes)
             ratio = area_ratio ? _rastergpu_area_ratio(mesh, pixels, token) : 1.0f0
             if sky !== nothing && token <= n_nodes
-                sky[token] *= ratio
+                sky[token] = Float32(sky_counts[token]) * ratio
             end
             if count > 0
                 projected = Float32(count) * pixel_area * ratio
@@ -5168,6 +5182,9 @@ end
 
 function _rastergpu_sky_buffer(data::RasterGPUSceneData)
     if data.sky_area_dev === nothing
+        # Incrementing a Float32 by one stalls at 2^24 hits. Keep the integer
+        # reduction device-local and transfer only its scaled per-node output.
+        data.sky_counts_dev = _rastergpu_allocate(data.backend, Int32, length(data.sector_area_host))
         data.sky_area_dev = _rastergpu_allocate(data.backend, Float32, length(data.sector_area_host);
             unified=KernelAbstractions.supports_unified(data.backend))
     end
@@ -5198,7 +5215,8 @@ function _rastergpu_project_direction!(
     n_nodes = length(geometry.node_ids)
     # KA queues kernels in order on this task. Wait at host reads, not
     # between clearing scratch space and the kernel that consumes it.
-    _rastergpu_clear_direction!(data, sky_area)
+    sky_counts = sky_area === nothing ? nothing : data.sky_counts_dev
+    _rastergpu_clear_direction!(data, sky_counts)
 
     if n_faces > 0 && n_pixels > 0 && n_nodes > 0
         _rastergpu_clear_tile_bins!(data)
@@ -5217,8 +5235,9 @@ function _rastergpu_project_direction!(
             Float32(plotbox.pix_x), Float32(plotbox.pix_y), Float32(plotbox.pixel_area),
             plotbox.nx, plotbox.ny, n_tiles_x, n_tiles_y, data.tile_size,
             data.tile_face_capacity, options.toricity, options.area_ratio,
-            data.max_hits_per_pixel, n_nodes, accumulate_dense_edges,
+            data.max_hits_per_pixel, n_nodes, accumulate_dense_edges, data.sort_by_face,
         )
+        face_tokens = data.sort_by_face ? data.face2node_index_dev : nothing
         bin_kernel = data.tile_size == 1 ?
             _rastergpu_bin_faces_to_covered_pixel_tiles_kernel!(data.backend, data.workgroupsize) :
             _rastergpu_bin_faces_to_tiles_kernel!(data.backend, data.workgroupsize)
@@ -5254,8 +5273,8 @@ function _rastergpu_project_direction!(
             reduce_bins!(
                 data.counts_dev, data.overflow_dev, data.visible_counts_dev, data.dense_edge_counts_dev,
                 data.tile_counts_dev, data.tile_faces_dev, data.tile_unwrapped_i_dev,
-                data.virtual_node_mask_dev, data.pavement_node_mask_dev,
-                data.node_transparency_dev, sky_area, params, Val(use_top_hit_kernel);
+                face_tokens, data.virtual_node_mask_dev, data.pavement_node_mask_dev,
+                data.node_transparency_dev, sky_counts, params, Val(use_top_hit_kernel);
                 ndrange=n_pixels,
             )
         elseif use_top_hit_kernel
@@ -5274,7 +5293,7 @@ function _rastergpu_project_direction!(
                 data.face_j_dev,
                 data.face_k_dev,
                 data.face2node_index_dev,
-                sky_area,
+                sky_counts,
                 params;
                 ndrange=n_tiles * data.tile_size * data.tile_size,
             )
@@ -5330,13 +5349,13 @@ function _rastergpu_project_direction!(
                 facets,
                 duplicates,
                 world_direction,
-                sky_area,
-                facets === nothing ? nothing : data.face2node_index_dev;
+                sky_counts,
+                face_tokens;
                 ndrange=n_pixels,
             )
         end
         scale! = _rastergpu_scale_coverage_kernel!(data.backend, data.workgroupsize)
-        scale!(data.sector_area_dev, data.visible_counts_dev, sky_area,
+        scale!(data.sector_area_dev, data.visible_counts_dev, sky_counts, sky_area,
             data.projected_mesh_area_dev, data.projected_pixels_area_dev, data.virtual_node_mask_dev,
             data.node_transparency_dev, data.opaque === nothing ? nothing : data.opaque.facets,
             Float32(plotbox.pixel_area), options.area_ratio; ndrange=length(data.visible_counts_dev))
@@ -5346,6 +5365,7 @@ function _rastergpu_project_direction!(
             use_top_hit_kernel || _rastergpu_throw_on_overflow!(data)
         end
     else
+        sky_area === nothing || fill!(sky_area, 0.0f0)
         KernelAbstractions.synchronize(data.backend)
     end
     return data
@@ -5547,17 +5567,59 @@ function compute_first_order(
     )
 end
 
-# Conservative opt-in policy based on the paired plate, Rubi and coffee
-# measurements. A large face count alone is insufficient on finite canvases.
-_auto_gpu_candidate(nfaces, options) =
-    options.toricity && !options.scattering && nfaces >= 100_000
+const _AUTO_GPU_MAX_HITS = 64
+const _AUTO_GPU_TILE_CAPACITY = 128
+
+# Include scene preparation in the crossover. In the finite Rubi sweep,
+# 41k faces still favored the CPU and 60k favored Metal on an M3 Max.
+function _auto_gpu_candidate(nfaces, options)
+    options.scattering && return false
+    options.cache_pixel_table && return false
+    options.debug_drop_leading_hit === nothing || return false
+    return nfaces >= (options.toricity ? 100_000 : 60_000)
+end
+
+# Finite grids need an independently measured crossover on each device family.
+_auto_finite_device(::Any) = false
+
+function _auto_finite_fits(points, nfaces, pitch, budget)
+    (isempty(points) || !(isfinite(pitch) && pitch > 0) || budget === nothing) && return false
+    # The 3D bounding-box diagonal bounds either projected span, even for
+    # oblique suns. Account for rounding at both ends of the pixel grid.
+    lo = hi = StaticArrays.SVector{3,Float64}(first(points))
+    for point in points
+        p = StaticArrays.SVector{3,Float64}(point)
+        lo = min.(lo, p)
+        hi = max.(hi, p)
+    end
+    span = norm(hi - lo) / pitch
+    isfinite(span) && span + 3 <= 1024 || return false
+    pixels = (ceil(Int, span) + 3)^2
+    # Avoid sparse canvases, and very coarse grids likely to overflow a bin.
+    pixels <= 5 * nfaces && nfaces <= 16 * pixels || return false
+    # Allow two sets of full stacks and tile bins during canvas growth.
+    # The regular allocation checks still enforce the actual buffer limits.
+    # Each one-pixel tile can store three Int32 arrays of face candidates
+    # and two 32-bit values per hit. Reserve room for counts and metadata.
+    per_pixel = 12 * _AUTO_GPU_TILE_CAPACITY + 8 * _AUTO_GPU_MAX_HITS + 64
+    estimate = 2 * (per_pixel * pixels + 64 * length(points) + 128 * nfaces)
+    return estimate <= budget
+end
 
 function _resolve_interception_backend(backend, scene, options)
     backend === :auto || return _resolve_interception_backend(backend)
-    _auto_gpu_candidate(length(scene.face2node), options) || return RasterCPUBackend()
+    nfaces = length(scene.face2node)
+    _auto_gpu_candidate(nfaces, options) || return RasterCPUBackend()
     device = _available_raster_device()
     device === nothing && return RasterCPUBackend()
-    return RasterGPUBackend(; backend=device, max_hits_per_pixel=64, tile_face_capacity=128)
+    if !options.toricity
+        _auto_finite_device(device) || return RasterCPUBackend()
+        budget = _rastergpu_total_allocation_budget(_rastergpu_backend_memory_info(device))
+        points = GeometryBasics.coordinates(scene.merged_mesh)
+        _auto_finite_fits(points, nfaces, options.pixel_size, budget) || return RasterCPUBackend()
+    end
+    return RasterGPUBackend(; backend=device, max_hits_per_pixel=_AUTO_GPU_MAX_HITS,
+        tile_face_capacity=_AUTO_GPU_TILE_CAPACITY)
 end
 
 function _resolve_interception_backend(backend::InterceptionBackend)
