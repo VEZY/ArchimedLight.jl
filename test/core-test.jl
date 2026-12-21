@@ -167,7 +167,9 @@ end
 end
 
 @testitem "RasterGPU allocation preflight reports actionable diagnostics" tags=[:core, :fast, :raster_gpu] begin
+    import KernelAbstractions
     config = ArchimedLight.RasterGPUBackendConfig(
+        backend=KernelAbstractions.CPU(),
         max_hits_per_pixel=64,
         tile_size=1,
         tile_face_capacity=1024,

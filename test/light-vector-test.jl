@@ -81,5 +81,11 @@ end
     using ArchimedLight
     import KernelAbstractions
     include(joinpath(@__DIR__, "gpu", "light-vector.jl"))
+    include(joinpath(@__DIR__, "gpu", "opaque.jl"))
+    include(joinpath(@__DIR__, "gpu", "radiation-cache.jl"))
+    include(joinpath(@__DIR__, "gpu", "compact-edges.jl"))
     test_raster_light_vectors(KernelAbstractions.CPU())
+    test_opaque_gpu(KernelAbstractions.CPU())
+    test_radiation_cache_gpu(KernelAbstractions.CPU())
+    test_compact_edges(KernelAbstractions.CPU())
 end

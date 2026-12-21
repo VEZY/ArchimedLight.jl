@@ -316,77 +316,41 @@ cache budget.
 
 ## Backend Selection
 
-The default backend is the CPU raster path:
+Triangle simulations default to `interception_backend=:raster_cpu`. Load
+Metal or CUDA to request a GPU. The following example assumes a scene,
+models, options and a weather row.
 
 ```julia
-step = run_light_step(scene, models, row, options; interception_backend=:raster_cpu)
+import CUDA
+
+sim = LightSimulation(scene, models; options, interception_backend=:raster_gpu)
+step = run_light(sim, row)
+info = cache_summary(sim)
+@show info.requested_backend info.resolved_backend info.device
 ```
 
-The native KernelAbstractions raster backend keeps the same public pipeline while
-running projection, visibility-stack, area-reduction, and scattering-topology
-kernels on the selected device:
+- `:raster_gpu` and `RasterGPUBackend()` require a functional GPU with
+  atomic support from a loaded Metal or CUDA extension.
+- `:ka_cpu` runs the same KernelAbstractions kernels on the CPU. Use it
+  for portable validation if you previously relied on `:raster_gpu` for this.
+- `:auto` chooses between the CPU reference and a GPU during preparation.
+  The current heuristic considers large periodic scenes without scattering.
 
-```julia
-using CUDA
-using KernelAbstractions
+Use `RasterGPUBackend(max_hits_per_pixel=128, tile_face_capacity=128)`
+to raise the default capacities of 32 hits per pixel and 32 faces per tile.
+Pass `backend=KernelAbstractions.get_backend(array)` to specify the device.
+Scattering follows GPU interception by default. To run scattering on the
+CPU, pass `scattering_backend=RaycastScatteringBackend()`.
 
-dev = KernelAbstractions.get_backend(CUDA.CuArray(zeros(Float32, 1)))
-ib = RasterGPUBackend(
-    backend=dev,
-    max_hits_per_pixel=128,
-    tile_size=1,
-    tile_face_capacity=128,
-    edge_accumulation=:auto,
-)
-sb = RasterGPUScatteringBackend(ib)
-
-step = run_light_step(
-    scene,
-    models,
-    row,
-    options;
-    interception_backend=ib,
-    scattering_backend=sb,
-)
-```
-
-GPU packages are intentionally not hard dependencies of ArchimedLight. Load
-Metal, CUDA, oneAPI, or AMDGPU in the calling environment and pass the
-corresponding KernelAbstractions backend. The symbol `:raster_gpu` selects the
-same implementation with the KernelAbstractions CPU backend and is useful for
-portable validation.
-
-Full-stack projections keep up to `max_hits_per_pixel=32` hits per projected
-pixel by default. Dense scenes can raise that value explicitly, with
-proportionally larger device buffers. `edge_accumulation=:auto` selects dense
-atomics when the backend supports them and the dense edge matrix fits; otherwise
-it uses counted sparse keys with host reduction.
-
-### Optional Metal validation
-
-Metal.jl remains outside the main package dependencies. The dedicated GPU test
-environment requires Metal 1.10.3 or newer, the first registered release with
-the atomic support needed by the RasterGPU kernels:
-
-```sh
-julia --project=test/gpu -e 'using Pkg; Pkg.instantiate()'
-ARCHIMEDLIGHT_TEST_METAL=required julia --project=test/gpu test/gpu/runtests.jl
-```
-
-The RasterGPU atomic kernels use `:monotonic` ordering. They need working
-Metal/KernelAbstractions atomics, but do not require acquire/release semantics.
-Metal.jl reports that capability only when the active toolchain provides MSL 4.1
-or newer; installing Metal.jl 1.10.3 does not by itself upgrade the system
-toolchain. The focused suite verifies atomic availability and compares
-first-order and scattering results against the CPU raster reference.
-
-Use `ARCHIMEDLIGHT_TEST_METAL=1` to skip gracefully when Metal is unavailable,
-or `required` to make missing hardware, drivers, or packages fail the run.
+Both raster backends support `opaque` ground, the optional `sky_fraction`
+and `light_vector` outputs, and reuse of fixed sky sectors with
+`cache_radiation=true`. The GPU computes visibility, while the host retains
+reduced directional responses and integrates the light budget.
 
 !!! warning
     `RasterGPUBackend` is experimental. Validate new devices and large scenes
-    against `RasterCPUBackend`, and size `max_hits_per_pixel`, `tile_size`, and
-    `tile_face_capacity` for the target geometry.
+    against `RasterCPUBackend`. See [GPU Backends And Benchmarks](gpu_backends.md)
+    for device requirements, selection rules, memory limits and hardware tests.
 
 ## Advanced Light Pipeline
 
@@ -681,20 +645,19 @@ displayed ray paths. Plotting defaults to `LightOptions(toricity=false)`.
 
 ## Backend Types
 
-The current public backend selectors are:
-
-This block lists schematic constructor calls:
+The exported concrete selectors control interception and scattering.
+The GPU constructors below assume that a suitable device is available.
 
 ```julia
 RasterCPUBackend()
 RaycastScatteringBackend()
+gpu = RasterGPUBackend()
+RasterGPUScatteringBackend(gpu)
 VoxelCPUBackend(; rays_per_voxel=1000, g=0.5, traversal=:dda)
 ```
 
-They can be passed explicitly to the pipeline helpers when you want to control
-the implementation used for interception or scattering. Only the concrete
-selectors are exported in `0.1.x`; the backend supertypes are internal, and
-defining new backend subtypes is not yet a supported extension interface.
+The backend supertypes are internal. Defining new backend subtypes is not
+yet a supported extension interface.
 
 ## Recommended Starting Points
 

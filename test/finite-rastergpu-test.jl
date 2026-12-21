@@ -121,6 +121,45 @@ end
         cpu_step = AL.run_light(cpu_sim, sky; step_duration_seconds=1.0)
         gpu_step = AL.run_light(gpu_sim, sky; step_duration_seconds=1.0)
         @test gpu_sim.cache.resolved_interception_backend === gpu
-        @test gpu_step.sky_fraction == cpu_step.sky_fraction
+        # Metal and the portable KA backend use a Float32 mesh-area correction.
+        @test keys(gpu_step.sky_fraction) == keys(cpu_step.sky_fraction)
+        for (id, value) in cpu_step.sky_fraction
+            @test gpu_step.sky_fraction[id] ≈ value atol=2e-6 rtol=2e-6
+        end
+        @test gpu_sim.cache.rastergpu_data.sky_area_dev !== nothing
+    end
+end
+
+@testitem "Raster device selection is explicit and observable" tags=[:fast, :raster_gpu] begin
+    import KernelAbstractions
+    AL = ArchimedLight
+    cfg = joinpath(@__DIR__, "fast_fixtures", "simpleplant_16_notoric", "input", "config.yml")
+    options, scene, meteo, models = AL.read_config(cfg)
+    options = AL.LightOptions(options; scattering=false, include_sky_fraction=false,
+        toricity=false, cache_radiation=false, cache_pixel_table=false)
+    @test !AL._auto_gpu_candidate(200_000, options)
+    toric = AL.LightOptions(options; toricity=true)
+    @test !AL._auto_gpu_candidate(416, toric)
+    @test AL._auto_gpu_candidate(118_848, toric)
+    @test !AL._auto_gpu_candidate(118_848, AL.LightOptions(toric; scattering=true))
+    for backend in (:raster_cpu, :auto, :ka_cpu)
+        sim = AL.LightSimulation(scene, models; options, interception_backend=backend)
+        @test AL.cache_summary(sim).resolved_backend === nothing
+        result = AL.run_light(sim, first(meteo))
+        summary = AL.cache_summary(sim)
+        @test summary.requested_backend === backend
+        @test result.sky_fraction === nothing
+        if backend === :ka_cpu
+            @test summary.resolved_backend isa AL.RasterGPUBackend
+            @test summary.device isa KernelAbstractions.CPU
+            @test sim.cache.rastergpu_data.sky_area_dev === nothing
+        else
+            @test summary.resolved_backend isa AL.RasterCPUBackend
+            @test summary.device === nothing
+        end
+    end
+    if AL._available_raster_device() === nothing
+        @test_throws ArgumentError AL.RasterGPUBackend()
+        @test_throws ArgumentError AL._resolve_interception_backend(:raster_gpu)
     end
 end

@@ -11,6 +11,9 @@ import Metal
 using Test
 
 include("light-vector.jl")
+include("opaque.jl")
+include("radiation-cache.jl")
+include("compact-edges.jl")
 
 const METAL_FLAG = lowercase(get(ENV, "ARCHIMEDLIGHT_TEST_METAL", ""))
 const METAL_REQUESTED = METAL_FLAG in ("1", "true", "yes", "on", "required", "force", "error")
@@ -135,7 +138,11 @@ end
             atomic_support = KernelAbstractions.supports_atomics(backend)
             if atomic_support
                 @test atomic_support
+                @test ArchimedLight.RasterGPUBackend().config.backend == backend
                 test_raster_light_vectors(backend)
+                test_opaque_gpu(backend)
+                test_radiation_cache_gpu(backend)
+                test_compact_edges(backend)
                 config_path = joinpath(
                     @__DIR__,
                     "..",

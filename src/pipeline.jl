@@ -317,29 +317,11 @@ function _store_sector_area_and_active_indices!(
     active_indices::Vector{Int},
     active_offsets::Vector{Int},
     sector_idx::Int,
-    values::Vector{Float64},
-)
-    @inbounds for i in eachindex(values)
-        v = values[i]
-        projected_area_by_sector[i, sector_idx] = v
-        v == 0.0 && continue
-        push!(active_indices, i)
-    end
-    active_offsets[sector_idx+1] = length(active_indices) + 1
-    return active_indices
-end
-
-function _store_device_sector_area_and_active_indices!(
-    projected_area_by_sector::Matrix{Float64},
-    active_indices::Vector{Int},
-    active_offsets::Vector{Int},
-    sector_idx::Int,
     values::AbstractVector{<:Real},
-    area_ratio::Union{Nothing,AbstractVector{Float64}}=nothing,
+    scale::Float64=1.0,
 )
     @inbounds for i in eachindex(values)
-        v = Float64(values[i])
-        area_ratio === nothing || (v *= area_ratio[i])
+        v = Float64(values[i]) * scale
         projected_area_by_sector[i, sector_idx] = v
         v == 0.0 && continue
         push!(active_indices, i)
@@ -516,13 +498,6 @@ function _build_sector_responses(
             end
         end
     end
-    if reserve_sun
-        # Keep the solar index span fixed as well as its matrix column. This
-        # bounds retained storage independently of the number of sun positions
-        # visited and avoids reallocating the diffuse active-index prefix.
-        append!(projected_area_active_indices, eachindex(geometry.node_ids))
-        projected_area_active_offsets[capacity + 1] = length(projected_area_active_indices) + 1
-    end
     emitter_transfer =
         emitter_received_fraction === nothing ? nothing :
         _finish_emitter_transfer(
@@ -532,12 +507,6 @@ function _build_sector_responses(
             prepared.emitter_nodes,
             emitter_sector_fraction,
         )
-    (
-        emitter_incident_power_par,
-        emitter_incident_power_nir,
-        emitter_escaped_power_par,
-        emitter_escaped_power_nir,
-    ) = _dense_emitter_power(emitter_transfer, prepared)
     scattering_topology =
         if scattering_edge_counts !== nothing
             opaque_ground !== nothing ? _opaque_ground_topology(scene, models, prepared, turtle, options, opaque_ground) : _build_scattering_topology_cache(
@@ -551,6 +520,32 @@ function _build_sector_responses(
         else
             nothing
         end
+    return _finish_sector_responses(
+        prepared, projected_area_by_sector, projected_area_active_indices,
+        projected_area_active_offsets, hits_all_sectors, emitter_transfer,
+        scattering_topology, sky_visible_sum, reserve_sun,
+    )
+end
+
+function _finish_sector_responses(
+    prepared, projected_area_by_sector, projected_area_active_indices,
+    projected_area_active_offsets, hits_all_sectors, emitter_transfer,
+    scattering_topology, sky_visible_sum, reserve_sun,
+)
+    geometry = prepared.geometry
+    if reserve_sun
+        # Keep the solar index span fixed as well as its matrix column. This
+        # bounds retained storage independently of the number of sun positions
+        # visited and avoids reallocating the diffuse active-index prefix.
+        append!(projected_area_active_indices, eachindex(geometry.node_ids))
+        projected_area_active_offsets[end] = length(projected_area_active_indices) + 1
+    end
+    (
+        emitter_incident_power_par,
+        emitter_incident_power_nir,
+        emitter_escaped_power_par,
+        emitter_escaped_power_nir,
+    ) = _dense_emitter_power(emitter_transfer, prepared)
     return SectorResponsesCache(
         prepared,
         _dense_sector_response_storage(
@@ -1772,7 +1767,7 @@ function _compute_extra_band_light(
     return extra_0_q, extra_q, extras_irr, extra_emitter_escaped_power
 end
 
-function _can_use_series_radiation_cache(::RasterCPUBackend)
+function _can_use_series_radiation_cache(::Union{RasterCPUBackend,RasterGPUBackend})
     true
 end
 
@@ -2147,6 +2142,13 @@ function _summarysize_turtle_cache_entry_retained_bytes(entry::TurtleLightCacheE
         entry.resident_bytes,
         entry.last_used_tick,
     )
+    graph = entry.scattering_graph
+    if graph !== nothing
+        dense = graph.dense[]
+        if dense !== nothing && (!isempty(dense.device_cache) || !isempty(dense.static.device_cache))
+            return _rastergpu_retained_bytes(retained, dense)
+        end
+    end
     return Base.summarysize(retained)
 end
 
@@ -2189,7 +2191,7 @@ function _float_dict_from_dense(node_ids::Vector{Int}, values::Vector{Float64})
     return out
 end
 
-@inline function _accumulate_scaled!(dst::Vector{Float64}, src::Vector{Float64}, scale::Float64)
+@inline function _accumulate_scaled!(dst::Vector{Float64}, src::Vector{<:AbstractFloat}, scale::Float64)
     iszero(scale) && return dst
     @inbounds for i in eachindex(dst)
         dst[i] += src[i] * scale
@@ -2212,8 +2214,7 @@ function _cache_supports_full_response(
     ib::InterceptionBackend,
 )
     prepared !== nothing || return false
-    ib isa RasterCPUBackend && return true
-    return false
+    return ib isa Union{RasterCPUBackend,RasterGPUBackend}
 end
 
 function _cache_mode_for(
@@ -2244,7 +2245,7 @@ function prepare_light_cache(
         "length unit $scene_unit. Convert geometry when assembling the PlantGeom scene " *
         "with `geometry_length_unit=...` and keep the target SceneUnits in metres.",
     ))
-    ib = _resolve_interception_backend(interception_backend)
+    ib = _resolve_interception_backend(interception_backend, scene, options)
     prepared =
         if ib isa RasterCPUBackend || ib isa RasterGPUBackend
             _prepare_interception_data(
@@ -2256,11 +2257,6 @@ function prepare_light_cache(
         else
             nothing
         end
-    # Only active opaque geometry needs facet-side preparation on the CPU.
-    # Unused model definitions must not disable the requested raster backend.
-    if ib isa RasterGPUBackend && any(_is_opaque_interception, prepared.node_interception_by_index)
-        ib = RasterCPUBackend()
-    end
     interception_geometry =
         prepared === nothing ? _scene_geometry_for_interception(scene, models, options) : prepared.geometry
     render_geometry = _light_render_geometry(interception_geometry)
@@ -2279,7 +2275,7 @@ function prepare_light_cache(
     estimated = prepared === nothing ? 0 : _estimate_light_cache_entry_bytes(prepared, options)
     rastergpu_data = nothing
     if ib isa RasterGPUBackend && prepared !== nothing
-        rastergpu_data = _rastergpu_scene_data(prepared, ib.config)
+        rastergpu_data = _rastergpu_scene_data(prepared, ib.config; needs_edges=options.scattering)
     end
     mode = _cache_mode_for(prepared, options, ib, limit)
     return LightSimulationCache(
@@ -2319,6 +2315,9 @@ function cache_summary(cache::LightSimulationCache)
     component_metadata = cache.component_metadata
     return (
         mode=cache.mode,
+        requested_backend=cache.interception_backend,
+        resolved_backend=cache.resolved_interception_backend,
+        device=cache.rastergpu_data === nothing ? nothing : cache.rastergpu_data.backend,
         estimated_entry_bytes=cache.estimated_entry_bytes,
         resident_bytes=cache.resident_bytes,
         node_metadata_bytes=cache.node_metadata === nothing ? 0 : Base.summarysize(cache.node_metadata),
@@ -2498,7 +2497,7 @@ end
 """
     cache_summary(sim)
 
-Return a named tuple summarizing the current radiation cache state for a
+Return the requested and resolved interception backends, the active device and the radiation cache state for a
 [`LightSimulation`](@ref).
 
 Arguments:
@@ -2509,6 +2508,9 @@ Arguments:
 function cache_summary(sim::LightSimulation)
     sim.cache === nothing && return (
         mode=:unprepared,
+        requested_backend=sim.interception_backend,
+        resolved_backend=nothing,
+        device=nothing,
         estimated_entry_bytes=0,
         resident_bytes=0,
         node_metadata_bytes=0,
@@ -3006,6 +3008,8 @@ function _evict_cache_entries!(cache::LightSimulationCache, required_bytes::Int;
     return nothing
 end
 
+include("rastergpu_cache.jl")
+
 function _build_turtle_cache_entry!(
     cache::LightSimulationCache,
     key::UInt64,
@@ -3015,10 +3019,13 @@ function _build_turtle_cache_entry!(
     prepared === nothing && error("Cannot build full-response cache entry without prepared interception data.")
     fixed_turtle = TurtleGrid(filter(s -> s.source != :sun, turtle.sectors))
     reserve_sun = !cache.options.all_in_turtle
-    responses = _build_sector_responses(
-        prepared, cache.scene, cache.models, fixed_turtle, cache.options;
-        reserve_sun=reserve_sun,
-    )
+    responses = if cache.rastergpu_data === nothing
+        _build_sector_responses(
+            prepared, cache.scene, cache.models, fixed_turtle, cache.options; reserve_sun,
+        )
+    else
+        _rastergpu_sector_responses(cache.rastergpu_data, cache, fixed_turtle, reserve_sun)::SectorResponsesCache
+    end
     n = _sector_count(responses)
     entry = TurtleLightCacheEntry(
         key,
@@ -3073,7 +3080,13 @@ function _update_sun_response!(
     areas = @view responses.dense.projected_area_by_sector[:, slot]
     hits = _hits_all_sectors(responses)
     new_hits = zeros(Int, length(hits))
-    visible_area = if new_sun !== nothing
+    visible_area = if new_sun === nothing
+        zeros(Float64, length(areas))
+    elseif cache.rastergpu_data !== nothing
+        _rastergpu_sun_response!(
+            new_hits, cache.rastergpu_data, turtle.sectors[new_sun].direction, cache.options,
+        )::Vector{Float64}
+    else
         projection = _prepared_direction_projection(
             responses.prepared, turtle.sectors[new_sun].direction, cache.options,
         )
@@ -3082,8 +3095,6 @@ function _update_sun_response!(
             _prepared_opaque_ground_context(responses.prepared))
         _accumulate_projection_hits!(new_hits, projection, geometry)
         projected_area
-    else
-        zeros(Float64, length(areas))
     end
     # Finish projection before replacing the accepted direction, so a failed
     # projection cannot leave the previous response partially invalidated.
@@ -3172,7 +3183,7 @@ function _cached_scattering_graph!(
     # The transfer graph depends on all-sector hit counts and static topology,
     # not on which unit sector provides the initial power.
     first = _combine_single_sector_response(entry.responses_cache, 1, "PAR", false)
-    backend = _resolve_scattering_backend(cache.scattering_mode, cache.scattering_backend)
+    backend = _cached_scattering_backend(cache)
     graph = build_scattering_transfer_graph(topology, first, cache.options, backend)
     entry.scattering_graph = graph
     retained_bytes = _turtle_cache_entry_retained_bytes(entry)
@@ -3317,7 +3328,7 @@ function _ensure_sector_band_caches_batch!(
     isempty(missing) && return nothing
 
     graph = _cached_scattering_graph!(cache, entry)
-    backend = _resolve_scattering_backend(cache.scattering_mode, cache.scattering_backend)
+    backend = _cached_scattering_backend(cache)
     if !_cached_sector_band_uses_cpu_dense(graph, backend)
         for sector_idx in missing
             _ensure_sector_band_cache!(cache, entry, sector_idx, band_u)
@@ -3367,7 +3378,7 @@ function _ensure_sector_band_cache!(
     existing !== nothing && return existing, iterations[sector_idx], converged[sector_idx]
 
     graph = _cached_scattering_graph!(cache, entry)
-    backend = _resolve_scattering_backend(cache.scattering_mode, cache.scattering_backend)
+    backend = _cached_scattering_backend(cache)
     if (band_u == "PAR" || band_u == "NIR") && graph.node_ids == geometry.node_ids
         device_snapshot = _scattering_device_cache_snapshot(graph)
         initial_power = _sector_band_initial_vector(entry.responses_cache, sector_idx, band_u)
@@ -3448,7 +3459,7 @@ function _assemble_cached_scattering(
             first,
             options;
             mode=cache.scattering_mode,
-            backend=cache.scattering_backend,
+            backend=_cached_scattering_backend(cache),
             nir_scattering=nir_scattering,
             scattering_graph=graph,
         )
@@ -3546,7 +3557,7 @@ function _compute_extra_band_light_cached(
                         first_band,
                         cache.options;
                         mode=cache.scattering_mode,
-                        backend=cache.scattering_backend,
+                        backend=_cached_scattering_backend(cache),
                         band=band,
                     )
                     _commit_cached_entry_growth!(cache, entry, device_snapshot)
@@ -3588,6 +3599,7 @@ struct _LightStepInterception
     responses_cache::Union{Nothing,SectorResponsesCache}
     scattering_topology::Union{Nothing,ScatteringTopologyCache}
     rastergpu_data::Any
+    sky_sum::Union{Nothing,Vector{Float64}}
 end
 
 @noinline function _uncached_step_interception(
@@ -3603,6 +3615,7 @@ end
     responses_cache = nothing
     scattering_topology = nothing
     rastergpu_data = nothing
+    sky_sum = nothing
     if ib isa RasterCPUBackend && options.scattering && isempty(extra_irr)
         prepared === nothing && (prepared = _prepare_interception_data(scene, models, options; include_budget_maps=true))
         first, scattering_topology =
@@ -3619,14 +3632,26 @@ end
             include_budget_maps=true,
         ))
         rastergpu_data = cache.rastergpu_data === nothing ?
-                         _rastergpu_scene_data(prepared, ib.config) :
+                         _rastergpu_scene_data(prepared, ib.config; needs_edges=options.scattering) :
                          cache.rastergpu_data
+        # Additional shortwave bands share visibility and transfer links.
+        # Keep reduced responses only for this step, even with no radiation
+        # cache. An emitter can supply a band absent from the meteo record.
+        if !isempty(prepared.emitter_nodes)
+            _include_emitter_extra_bands!(extra_irr, prepared.emitter_power_per_band_per_node)
+        end
+        if !isempty(extra_irr)
+            responses_cache = _rastergpu_sector_responses(rastergpu_data, cache, turtle, false)
+            first = _combine_sector_responses(responses_cache, fluxes)
+            return _LightStepInterception(first, prepared, responses_cache, nothing, rastergpu_data, nothing)
+        end
         # Keep an explicitly requested CPU scattering backend independent.
         share_projection = options.scattering &&
             (cache.scattering_backend === nothing || cache.scattering_backend isa RasterGPUScatteringBackend)
         counts = share_projection ? _RasterGPUScatteringCounts(rastergpu_data) : nothing
+        sky_sum = options.include_sky_fraction ? zeros(Float64, length(prepared.geometry.node_ids)) : nothing
         first = _compute_first_order_rastergpu(rastergpu_data, turtle, fluxes, options;
-            directional, scattering_counts=counts)
+            directional, scattering_counts=counts, sky_sum)
         if counts !== nothing
             scattering_topology = _build_scattering_topology_cache(
                 scene, models, prepared, _edge_counts_from_packed(counts.edges),
@@ -3641,7 +3666,7 @@ end
         first = compute_first_order(scene, models, turtle, fluxes, options; backend=ib)
     end
     return _LightStepInterception(
-        first, prepared, responses_cache, scattering_topology, rastergpu_data,
+        first, prepared, responses_cache, scattering_topology, rastergpu_data, sky_sum,
     )
 end
 
@@ -3662,6 +3687,7 @@ end
     extra_emitter_escaped_power::Dict{String,Dict{Int,Float64}},
     step_duration_seconds::Real,
     directional=nothing,
+    sky_sum=nothing,
 )
     scene, models, options = cache.scene, cache.models, cache.options
     budget = integrate_light(
@@ -3678,16 +3704,11 @@ end
         absorption_par_per_node=prepared === nothing ? nothing : prepared.absorption_par_per_node,
         absorption_nir_per_node=prepared === nothing ? nothing : prepared.absorption_nir_per_node,
     )
-    sky_fraction =
-        options.include_sky_fraction ?
-        _compute_sky_fraction(
-            scene,
-            models,
-            turtle,
-            options;
-            prepared=prepared,
-            responses_cache=responses_cache,
-        ) : nothing
+    sky_fraction = if sky_sum !== nothing
+        _sky_fraction_by_node(scene, prepared.geometry.node_ids, sky_sum)
+    elseif options.include_sky_fraction
+        _compute_sky_fraction(scene, models, turtle, options; prepared, responses_cache)
+    end
     vectors, powers = _finish_directions(directional, responses_cache, turtle, fluxes)
     return LightStepResult(
         sky,
@@ -3749,6 +3770,7 @@ function _run_light_step_cached(
     responses_cache = nothing
     scattering_topology = nothing
     rastergpu_data = nothing
+    sky_sum = nothing
     extra_irr = _extra_band_irradiance(resolved, meteo_row, options)
     first = nothing
     scat = nothing
@@ -3778,6 +3800,7 @@ function _run_light_step_cached(
         responses_cache = interception.responses_cache
         scattering_topology = interception.scattering_topology
         rastergpu_data = interception.rastergpu_data
+        sky_sum = interception.sky_sum
         scat = Base.inferencebarrier(_compute_scattering_with_flags)(
             scene,
             models,
@@ -3785,9 +3808,7 @@ function _run_light_step_cached(
             first,
             options;
             mode=cache.scattering_mode,
-            backend=(rastergpu_data !== nothing && cache.scattering_backend === nothing) ?
-                    RasterGPUScatteringBackend(ib) :
-                    cache.scattering_backend,
+            backend=_step_scattering_backend(ib, cache.scattering_backend),
             nir_scattering=nir_scattering,
             responses_cache=responses_cache,
             scattering_topology=scattering_topology,
@@ -3803,9 +3824,7 @@ function _run_light_step_cached(
                 options;
                 interception_backend=ib,
                 scattering_mode=cache.scattering_mode,
-                scattering_backend=(rastergpu_data !== nothing && cache.scattering_backend === nothing) ?
-                                   RasterGPUScatteringBackend(ib) :
-                                   cache.scattering_backend,
+                scattering_backend=_step_scattering_backend(ib, cache.scattering_backend),
                 responses_cache=responses_cache,
                 prepared=prepared,
                 resolved_step=resolved,
@@ -3817,6 +3836,7 @@ function _run_light_step_cached(
         extra_0_q, extra_q, extra_irr, extra_emitter_escaped_power,
         resolved.duration_seconds,
         directional,
+        sky_sum,
     )
 end
 
@@ -3867,6 +3887,7 @@ function _run_light_turtle_cached(
     responses_cache = nothing
     scattering_topology = nothing
     rastergpu_data = nothing
+    sky_sum = nothing
     first = nothing
     scat = nothing
     extra_irr = Dict{String,Float64}()
@@ -3886,6 +3907,7 @@ function _run_light_turtle_cached(
         responses_cache = interception.responses_cache
         scattering_topology = interception.scattering_topology
         rastergpu_data = interception.rastergpu_data
+        sky_sum = interception.sky_sum
         scat = Base.inferencebarrier(_compute_scattering_with_flags)(
             scene,
             models,
@@ -3893,9 +3915,7 @@ function _run_light_turtle_cached(
             first,
             options;
             mode=cache.scattering_mode,
-            backend=(rastergpu_data !== nothing && cache.scattering_backend === nothing) ?
-                    RasterGPUScatteringBackend(ib) :
-                    cache.scattering_backend,
+            backend=_step_scattering_backend(ib, cache.scattering_backend),
             nir_scattering=nir_scattering,
             responses_cache=responses_cache,
             scattering_topology=scattering_topology,
@@ -3912,9 +3932,7 @@ function _run_light_turtle_cached(
             options;
             interception_backend=ib,
             scattering_mode=cache.scattering_mode,
-            scattering_backend=(rastergpu_data !== nothing && cache.scattering_backend === nothing) ?
-                               RasterGPUScatteringBackend(ib) :
-                               cache.scattering_backend,
+            scattering_backend=_step_scattering_backend(ib, cache.scattering_backend),
             responses_cache=responses_cache,
             prepared=prepared,
         )::_ExtraBandLightResult
@@ -3924,6 +3942,7 @@ function _run_light_turtle_cached(
         extra_0_q, extra_q, extra_irr, extra_emitter_escaped_power,
         Float64(step_duration_seconds),
         directional,
+        sky_sum,
     )
 end
 
@@ -4459,7 +4478,7 @@ function run_light_series(
         check_boundaries=check_boundaries,
         return_resolved=true,
     )
-    if _can_use_series_radiation_cache(_resolve_interception_backend(interception_backend)) && options.cache_radiation
+    if _can_use_series_radiation_cache(_resolve_interception_backend(interception_backend, scene, options)) && options.cache_radiation
         cache = prepare_light_cache(
             scene,
             models,

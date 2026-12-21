@@ -135,9 +135,14 @@ before aggregating links. Per-node outputs retain the node-mean radiance
 approximation. Ground must be described by nonvertical terrain facets;
 input winding does not determine the upward orientation. Arbitrary closed or
 vertical opaque objects are not supported. Concave opaque ground patches may
-reflect radiation to one another through the scattering iterations. Triangle
-opaque facet-link preparation currently runs on the CPU; the prepared matrix
-can still use the existing GPU propagation backend.
+reflect radiation to one another through the scattering iterations.
+
+The CPU and RasterGPU paths apply the same side and blocking rules. For
+RasterGPU, the scene preparation uploads the upward normals once. The device
+keeps facet identifiers until it has checked visibility and the direction
+of each scattering link. The ground therefore needs the full hit stack,
+even for a first-order solve. Increase `max_hits_per_pixel` for deep scenes
+if a stack overflows.
 
 This differs from first-order `transparency`: setting that value to zero in
 `Translucent` does not remove its diffuse transmission. Its band scattering

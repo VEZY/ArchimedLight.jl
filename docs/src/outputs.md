@@ -97,11 +97,15 @@ unobstructed horizontal leaf.
 Set `LightOptions(include_sky_fraction=true)` to retain the values. YAML
 `component_variables.sky_fraction: true` and `opf_variables.sky_fraction: true`
 enable the same option. The PlantSimEngine adapter requests the field for its
-organ outputs. Ordinary triangle runs skip the calculation. The explicit
-`write_component_values` export includes the column and reconstructs it from
-geometry if the supplied result has no retained values. A matching directional
-cache can supply opaque visible areas without rasterizing again. Raster GPU runs use the
-CPU geometry path for this diagnostic. Voxel results do not provide this field.
+organ outputs. On the [GPU raster backend](gpu_backends.md), the device
+counts visible pixels during the sky projections and the host combines the
+reduced areas with the sector weights. Leaving the option disabled skips
+this calculation and its dedicated device buffer.
+
+If `write_component_values` needs the column and the result lacks it, the
+exporter reuses compatible cached visibility or reconstructs it from the
+geometry on the CPU. Enable the option before simulation to avoid a late
+projection. Voxel results do not provide this field.
 
 ## 2. Query Values By Scene Metadata
 

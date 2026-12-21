@@ -12,8 +12,28 @@ Reference interception backend based on CPU raster projection.
 """
 struct RasterCPUBackend <: InterceptionBackend end
 
+# Loading ArchimedLight alone never initializes a vendor runtime.
+function _available_raster_device()
+    for extension in (:ArchimedLightMetalExt, :ArchimedLightCUDAExt)
+        ext = Base.get_extension(@__MODULE__, extension)
+        ext === nothing && continue
+        dev = ext.raster_device()
+        dev === nothing && continue
+        KernelAbstractions.supports_atomics(dev) && return dev
+    end
+    return nothing
+end
+
+function _required_raster_device()
+    device = _available_raster_device()
+    device === nothing && throw(ArgumentError(
+        "No functional GPU with atomic support. Load Metal or CUDA, pass a " *
+        "KernelAbstractions backend explicitly, or use :ka_cpu for portable validation."))
+    return device
+end
+
 """
-    RasterGPUBackendConfig(; backend=KernelAbstractions.CPU(), workgroupsize=nothing,
+    RasterGPUBackendConfig(; backend, workgroupsize=nothing,
         max_hits_per_pixel=32, tile_size=1, tile_face_capacity=32,
         top_hit_tile_size=1, top_hit_tile_face_capacity=nothing,
         edge_accumulation=:auto, dense_edge_limit_bytes=512 * 1024^2,
@@ -22,6 +42,8 @@ struct RasterCPUBackend <: InterceptionBackend end
 Configuration for the native KernelAbstractions raster backend. The `backend`
 field is a KernelAbstractions backend; GPU packages are loaded by callers. The
 same device kernels are used for CPU-backed validation and GPU execution.
+If omitted, the device is selected from loaded Metal or CUDA extensions.
+Use an explicit KernelAbstractions.CPU() to exercise GPU kernels on a CPU.
 """
 struct RasterGPUBackendConfig{B}
     backend::B
@@ -73,7 +95,7 @@ struct RasterGPUBackendConfig{B}
 end
 
 function RasterGPUBackendConfig(;
-    backend=KernelAbstractions.CPU(),
+    backend=_required_raster_device(),
     workgroupsize::Union{Nothing,Integer}=nothing,
     max_hits_per_pixel::Integer=32,
     tile_size::Integer=1,
