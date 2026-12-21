@@ -139,8 +139,9 @@ when the table fits and saves space. Otherwise the host reads the hit stacks.
 ## Metal Environment
 
 Metal 1.10.3 is the minimum compatible version in the optional package
-extension and the dedicated GPU test environment. From a checkout with the
-root environment instantiated, run the focused suite.
+extension and the dedicated GPU test environment. Both test environments
+load this checkout through a relative package source. Run the focused suite
+from the repository root.
 
 ```sh
 julia --project=test/gpu -e 'using Pkg; Pkg.instantiate()'
@@ -160,11 +161,11 @@ The strict suite fails before launching kernels if
 
 ## CUDA Validation
 
-Use an environment containing this ArchimedLight checkout, CUDA,
-KernelAbstractions and Test. Run the NVIDIA regression from the repository root.
+Run the NVIDIA regression from the repository root.
 
-```julia
-include("test/gpu/cuda-runtests.jl")
+```sh
+julia --project=test/gpu/cuda -e 'using Pkg; Pkg.instantiate()'
+julia --project=test/gpu/cuda test/gpu/cuda-runtests.jl
 ```
 
 On a cluster, run it on an allocated GPU compute node. The suite requires a
