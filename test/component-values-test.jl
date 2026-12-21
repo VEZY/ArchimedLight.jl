@@ -292,6 +292,70 @@ end
     @test owner_table.aPPFD == 5.0 .* owner_table.Ra_PAR_f
 end
 
+@testitem "Organ-specific light tables select only requested metric columns" tags=[:component_values, :fast] setup=[ComponentValuesHelper] begin
+    using ArchimedLight
+    using StaticArrays: SVector
+    import Tables
+
+    original = ComponentValuesHelper.controlled_step()
+    # Metadata also describes a fourth, non-radiative node. Join by ID even
+    # when the two snapshots are ordered differently.
+    ids = [13, 12, 14, 11]
+    nodes = ArchimedLight.LightNodeMetadata(
+        ids, ids, ids, ids, ids, fill("coffee", 4), ["Bud", "Leaf", "Stem", "Leaf"],
+        fill(:Mesh, 4), fill(1, 4), NamedTuple(), NamedTuple(),
+    )
+    sky = Dict(11 => 0.1, 12 => 0.5, 13 => 0.7)
+    step = LightStepResult(
+        original.sky, original.turtle, original.fluxes, original.first_order, nothing,
+        original.budget, original.extra_band_irradiance, sky, nothing, nodes,
+        original.component_metadata,
+    )
+    outputs = (Leaf=(:aPPFD, :Ra_SW_f, :Ra_PAR_q, :sky_fraction), Bud=(:Ri_PAR_0_f,))
+    tables = component_values(step; outputs, par_energy_to_photon=5.)
+    full = component_values(step; par_energy_to_photon=5.)
+    @test keys(tables) == (:Leaf, :Bud)
+    @test Tables.istable(typeof(tables.Leaf))
+    @test tables.Leaf.node_id == [11, 12]
+    @test tables.Bud.node_id == [13]
+    @test keys(tables.Bud) == (:node_id, :source_owner, :radiative_mesh_area, :Ri_PAR_0_f)
+    @test tables.Bud.Ri_PAR_0_f == full.Ri_PAR_0_f[3:3]
+    @test tables.Leaf.aPPFD == full.aPPFD[1:2]
+    @test tables.Leaf.sky_fraction == [0.1, 0.5]
+    @test !hasproperty(tables.Leaf, :Ri_PAR_0_f)
+    @test isempty(component_values(step; outputs=(Stem=(:Ra_PAR_f,),)).Stem.node_id)
+
+    owners = component_values(step; outputs, level=:source_owner)
+    aggregation = CompiledComponentAggregation(step)
+    @test component_values(step, aggregation; outputs) == owners
+    all_owners = component_values(step, aggregation)
+    @test owners.Leaf.radiative_mesh_area == [4.0]
+    @test only(owners.Leaf.sky_fraction) ≈ 0.4
+    for metric in (:aPPFD, :Ra_SW_f, :Ra_PAR_q)
+        @test only(owners.Leaf[metric]) == first(all_owners[metric])
+    end
+    @test_throws ArgumentError component_values(original; outputs)
+    @test_throws ArgumentError component_values(step; outputs=(Leaf=(:invalid,),))
+    @test_throws ArgumentError component_values(step; outputs=(Leaf=(:aPPFD, :aPPFD),))
+    @test_throws ArgumentError component_values(step; outputs=(Leaf=(:light_vector,),))
+
+    # A highly lit small component contributes more to the directional signal
+    # than a shaded large component. A completely shaded owner gets zero.
+    vectors = Dict(11 => SVector(1., 0., 0.), 12 => SVector(0., 1., 0.), 13 => SVector(0., 0., 0.))
+    powers = Dict(11 => 3., 12 => 1., 13 => 0.)
+    directed = LightStepResult(
+        step.sky, step.turtle, step.fluxes, step.first_order, nothing, step.budget,
+        step.extra_band_irradiance, sky, nothing, nodes, step.component_metadata, vectors, powers,
+    )
+    dirs = (Leaf=(:light_vector,), Bud=(:light_vector,))
+    @test component_values(directed; outputs=dirs).Leaf.light_vector == [vectors[11], vectors[12]]
+    weighted = component_values(directed, aggregation; outputs=dirs)
+    @test only(weighted.Leaf.light_vector) ≈ SVector(0.75, 0.25, 0.)
+    @test iszero(only(weighted.Bud.light_vector))
+    nodes.type[2] = "Stem"
+    @test_throws ArgumentError component_values(step; outputs, level=:source_owner)
+end
+
 @testitem "Compiled aggregation validates generation and reuses buffers" tags = [:component_values, :fast] setup = [ComponentValuesHelper] begin
     using ArchimedLight
     import PlantGeom

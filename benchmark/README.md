@@ -24,6 +24,22 @@ both compared revisions. Loading the suite alone does not execute benchmark
 setup or the measured operations. Preserve identical forcing, geometry, and
 output-retention settings when comparing timings.
 
+## Directional light
+
+Load `benchmark/light_vector.jl` in the benchmark environment and call
+`LightVectorBench.run_cases()`. Use the same file on a baseline revision.
+It detects whether the solver supports directional light. The fixture has
+400 leaf plates and 16 transparent bud probes. Each median covers 31 warm
+batches of 20 cached steps or one uncached step per batch. The timer excludes
+scene creation, compilation and the first solve. The separate table timing
+includes filtering and materializing the selected columns.
+
+To include PlantSimEngine publication, use the `benchmark/plantsimengine`
+environment. Load `benchmark/plantsimengine/selected_outputs.jl` and call
+`SelectedOutputBench.run_cases()`. Both cases advance the same fixed scene
+one step with output history disabled. Leaves receive aPPFD and buds receive
+incident PAR. Only the second case also sends the light vector to buds.
+
 The `Coffee` group covers the complete coffee scene with 2,500 ground cells:
 
 - `end-to-end 46 sectors scattering 5 mm` includes configuration and scene

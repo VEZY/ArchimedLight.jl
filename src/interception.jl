@@ -5965,6 +5965,7 @@ function _compute_first_order(
     fluxes::DirectionalFluxes,
     options::LightOptions,
     ;
+    directional=nothing,
     emitter_band_par::Union{Nothing,AbstractString}="PAR",
     emitter_band_nir::Union{Nothing,AbstractString}="NIR",
 )
@@ -5985,6 +5986,7 @@ function _compute_first_order(
         _accumulate_projection_hits!(hits_per_node, projection, geometry)
 
         par_flux = fluxes.par[k]
+        _accumulate_direction!(directional, sector, par_flux, visible_area)
         nir_flux = options.nir_interception ? fluxes.nir[k] : 0.0
         if par_flux == 0.0 && nir_flux == 0.0
             continue

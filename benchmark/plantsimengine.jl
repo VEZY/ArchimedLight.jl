@@ -220,7 +220,7 @@ end
 @noinline function _pse_benchmark_kernel_step!(case)
     PlantSimEngine.run!(
         case.kernel,
-        case.target.status,
+        hasproperty(case.target, :status_view) ? case.target.status_view.status : case.target.status,
         case.environment,
         case.simulation.constants,
         case.context,

@@ -1792,6 +1792,8 @@ LightBudget(
     Dict{String,Dict{Int,Float64}}(),
 )
 
+const _LightVector = StaticArrays.SVector{3,Float64}
+
 """
     LightStepResult
 
@@ -1806,6 +1808,13 @@ Historical unattributed scenes keep this field as `nothing`. By default results
 also retain the broader
 [`LightNodeMetadata`](@ref) snapshot used by scene-aware queries across dynamic
 scene updates.
+
+With `light_vector_nodes`, `light_vector[id]` points from the receiver
+towards the visible sky and sun in scene coordinates. It is the mean of
+unit directions weighted by their incident PAR powers. Its norm is at most
+one, with zero returned in darkness. `directional_par_power[id]` retains
+the corresponding weight in W for combining mesh components. Both maps
+are `nothing` by default. Scattered light and local emitters are excluded.
 """
 struct LightStepResult
     sky::SkyState
@@ -1819,7 +1828,11 @@ struct LightStepResult
     render_geometry::Union{Nothing,LightRenderGeometry}
     node_metadata::Union{Nothing,LightNodeMetadata}
     component_metadata::Union{Nothing,LightComponentMetadata}
+    light_vector::Union{Nothing,Dict{Int,_LightVector}}
+    directional_par_power::Union{Nothing,Dict{Int,Float64}}
 end
+
+LightStepResult(args::Vararg{Any,11}) = LightStepResult(args..., nothing, nothing)
 
 LightStepResult(
     sky::SkyState,

@@ -15,7 +15,8 @@ Voxel results use the same metric selectors through
 ## 1. In-Memory Outputs: `LightBudget`
 
 The core output of `run_light` for one meteo row is shown below. This example
-uses 1 cm pixels for a quick demonstration and also requests sky visibility.
+uses 1 cm pixels, requests sky visibility and records the direction of
+incoming light on coffee metamers.
 
 ```@example outputs
 using ArchimedLight
@@ -25,7 +26,7 @@ config = joinpath(repo_root, "example_2", "config.yml")
 sim, meteo = read_simulation(config)
 update_options!(sim, LightOptions(sim.options; pixel_size=0.01, include_sky_fraction=true))
 row = first(meteo)
-step = run_light(sim, row)
+step = run_light(sim, row; light_vector_nodes=(:Metamer,))
 budget = step.budget;
 ```
 
@@ -162,6 +163,33 @@ can materialize detailed or grouped results when DataFrames.jl is loaded.
 Summing per-component energy (`*_energy` or historical `*_q`) gives an energy
 total. Flux values are normalized independently by each component's area, so
 their direct sum generally is not a meaningful scene-scale flux.
+
+### Choose columns by organ type
+
+In the coffee scene, keep absorbed photon flux density on leaves and
+first-order incident PAR irradiance and light direction on metamers. Use
+the display names from `unique(step.node_metadata.type)` as the keys of a
+named tuple. All other components still participate in the light calculation.
+
+```@example outputs
+selection = (Leaf=(:aPPFD,), Metamer=(:Ri_PAR_0_f, :light_vector))
+tables = component_values(step; outputs=selection)
+(leaf=propertynames(tables.Leaf), metamer=propertynames(tables.Metamer))
+```
+
+Each table keeps its component identities and `radiative_mesh_area`.
+Leave `store_node_metadata=true` to select by type. For one row per botanical
+owner, pass `level=:source_owner` when each owner has a single component type.
+The tables retain components with positive radiative area. The scene CSV
+also preserves zero-area geometry, including 17 metamers in this example.
+
+The raster CPU backend records directions only when requested during
+`run_light`. Here `light_vector_nodes=(:Metamer,)` selects the receivers.
+Each `light_vector` points toward the visible sun and sky in scene coordinates.
+It averages unit directions weighted by direct and diffuse sky PAR power,
+excluding scattering and artificial emitters. Its length approaches one for a
+single light source and is zero in darkness. Use `Ri_PAR_0_f` for irradiance
+in W m⁻². For model coupling, see [PlantSimEngine](plantsimengine.md).
 
 ### Voxel Individuals, Organs And Ground
 
@@ -358,6 +386,19 @@ isfile(component_path)
 
 `step_index_base=0` is available for compatibility with historical harness
 outputs.
+
+Pass the same `selection` to export the leaf and metamer rows from the
+single step above. The CSV keeps identity and geometry columns. A metric
+left out for one type has blank cells on its rows. The three vector columns
+are `light_vector_x`, `light_vector_y` and `light_vector_z`.
+
+```@example outputs
+mktempdir() do dir
+    path = joinpath(dir, "coffee.csv")
+    write_component_values(path, sim, step; outputs=selection)
+    readline(path)
+end
+```
 
 ### `scene_values.csv`
 

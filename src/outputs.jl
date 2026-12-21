@@ -302,9 +302,170 @@ function _derive_light_coupling_columns!(columns, par_energy_to_photon::Float64)
     return columns
 end
 
+const _SELECTABLE_LIGHT_METRICS = (
+    keys(_new_light_metric_columns(0))..., :area, :sky_fraction, :light_vector,
+)
+const _ENERGY_METRICS = filter(name -> endswith(String(name), "_q"), _SELECTABLE_LIGHT_METRICS)
+
+function _validate_metric_names(names)
+    names isa Tuple && !isempty(names) && allunique(names) &&
+        all(name -> name isa Symbol && name in _SELECTABLE_LIGHT_METRICS, names) || throw(ArgumentError(
+            "Expected a nonempty tuple of unique light metrics, got $(repr(names)).",
+        ))
+end
+
+function _validate_type_outputs(outputs)
+    outputs isa NamedTuple && !isempty(outputs) || throw(ArgumentError(
+        "Use a named tuple of metrics per type, e.g. outputs=(Leaf=(:aPPFD,),).",
+    ))
+    foreach(_validate_metric_names, outputs)
+    return outputs
+end
+
+function _new_selected_metric_columns(names::Tuple, n::Int)
+    _validate_metric_names(names)
+    return NamedTuple{names}(map(names) do name
+        name === :light_vector ? Vector{_LightVector}(undef, n) : Vector{Float64}(undef, n)
+    end)
+end
+
+@inline function _selected_light_vector(step, id)
+    vectors = step.light_vector
+    (vectors !== nothing && haskey(vectors, id)) || throw(ArgumentError(
+        "No light vector for component $id. Request it with light_vector_nodes in run_light.",
+    ))
+    value = vectors[id]
+    all(isfinite, value) || throw(ArgumentError("Invalid light vector for component $id."))
+    return value
+end
+
+@inline function _selected_sky_fraction(sky, id)
+    value = sky === nothing ? NaN : get(sky, id, NaN)
+    isfinite(value) && value >= 0.0 || throw(ArgumentError(
+        "Missing or invalid sky_fraction for component $id. Set include_sky_fraction=true.",
+    ))
+    return value
+end
+
+# A vector is a first moment divided by sky PAR power. Sum its numerator
+# and denominator separately across components. Darkness has no direction.
+function _fill_owner_vectors!(dest, step, ids, positions, scratch)
+    power = scratch === nothing ? zeros(length(dest)) : fill!(scratch, 0.0)
+    fill!(dest, zero(_LightVector))
+    for i in eachindex(ids)
+        id = ids[i]
+        j = positions[i]
+        vector = _selected_light_vector(step, id)
+        weight = _light_vector_power(step, id)
+        isfinite(weight) && weight >= 0.0 || throw(ArgumentError(
+            "Invalid directional PAR power for component $id.",
+        ))
+        power[j] += weight
+        dest[j] += weight * vector
+    end
+    for j in eachindex(dest)
+        power[j] > 0 && (dest[j] /= power[j])
+    end
+end
+
+@inline function _selected_component_metric(step, maps, sky, id, name, conversion)
+    name === :sky_fraction && return _selected_sky_fraction(sky, id)
+    name === :light_vector && return _selected_light_vector(step, id)
+    name === :aPPFD && return get(maps.Ra_PAR_f, id, 0.0) * conversion
+    name === :Ra_SW_f && return get(maps.Ra_PAR_f, id, 0.0) + get(maps.Ra_NIR_f, id, 0.0)
+    return get(getproperty(maps, name), id, 0.0)
+end
+
+# Share the selected-column path with the PlantSimEngine extension. Nothing
+# in this path runs for the original all-column table or its refill method.
+function _fill_selected_metric_columns!(
+    columns::NamedTuple{names}, step::LightStepResult, ids, positions, areas, owner_area,
+    conversion::Float64, scratch=nothing,
+) where {names}
+    maps = _light_budget_maps(step)
+    ntuple(Val(length(names))) do i
+        name = names[i]
+        dest = getfield(columns, i)
+        if name === :area
+            copyto!(dest, owner_area)
+        elseif positions === nothing
+            for j in eachindex(ids)
+                dest[j] = _selected_component_metric(
+                    step, maps, step.sky_fraction, ids[j], name, conversion,
+                )
+            end
+        elseif name === :light_vector
+            _fill_owner_vectors!(dest, step, ids, positions, scratch)
+        elseif name === :sky_fraction
+            for id in ids
+                _selected_sky_fraction(step.sky_fraction, id)
+            end
+            _mean_owner_metric!(dest, step.sky_fraction, ids, positions, areas, owner_area)
+        elseif name === :aPPFD || name === :Ra_SW_f
+            _mean_owner_metric!(dest, maps.Ra_PAR_f, ids, positions, areas, owner_area)
+            if name === :aPPFD
+                dest .*= conversion
+            else
+                nir = scratch === nothing ? similar(dest) : scratch
+                _mean_owner_metric!(nir, maps.Ra_NIR_f, ids, positions, areas, owner_area)
+                dest .+= nir
+            end
+        elseif name in _ENERGY_METRICS
+            _sum_owner_metric!(dest, getproperty(maps, name), ids, positions)
+        else
+            _mean_owner_metric!(dest, getproperty(maps, name), ids, positions, areas, owner_area)
+        end
+        nothing
+    end
+    return columns
+end
+
+function _component_tables_by_type(step, metadata, outputs, conversion, aggregation)
+    _validate_type_outputs(outputs)
+    nodes = step.node_metadata
+    nodes === nothing && throw(ArgumentError(
+        "Selecting by organ type requires store_node_metadata=true.",
+    ))
+    # Node metadata may also contain zero-area geometry omitted from the
+    # radiative metadata, so join by node ID rather than row number.
+    by_id = metadata.node_id == nodes.node_id ? nothing : Dict(zip(nodes.node_id, nodes.type))
+    groups = map(_ -> Int[], outputs)
+    by_type = Dict(String(name) => groups[name] for name in keys(groups))
+    for (i, id) in pairs(metadata.node_id)
+        type = by_id === nothing ? nodes.type[i] : by_id[id]
+        rows = get(by_type, type, nothing)
+        rows === nothing || push!(rows, i)
+    end
+    return map(groups, outputs) do rows, names
+        ids = metadata.node_id[rows]
+        areas = metadata.radiative_area[rows]
+        if aggregation === nothing
+            positions = nothing
+            owner_area = areas
+            identity = (node_id=_ReadOnlyVector(ids), source_owner=_ReadOnlyVector(metadata.source_owner[rows]))
+        else
+            global_indices = aggregation.component_to_owner[rows]
+            selected = sort!(unique(global_indices))
+            local_index = Dict(idx => j for (j, idx) in pairs(selected))
+            positions = [local_index[idx] for idx in global_indices]
+            owner_area = zeros(length(selected))
+            for j in eachindex(positions)
+                owner_area[positions[j]] += areas[j]
+            end
+            owner_area == aggregation.owner_radiative_area[selected] || throw(ArgumentError(
+                "A source owner spans several component types. Select level=:component instead.",
+            ))
+            identity = (source_owner=_ReadOnlyVector(aggregation.owner_keys[selected]),)
+        end
+        columns = _new_selected_metric_columns(names, length(owner_area))
+        _fill_selected_metric_columns!(columns, step, ids, positions, areas, owner_area, conversion)
+        merge(identity, (radiative_mesh_area=_ReadOnlyVector(owner_area),), columns)
+    end
+end
+
 """
-    component_values(step; level=:component, par_energy_to_photon=4.57)
-    component_values(step, aggregation; par_energy_to_photon=4.57)
+    component_values(step; level=:component, par_energy_to_photon=4.57, outputs=nothing)
+    component_values(step, aggregation; par_energy_to_photon=4.57, outputs=nothing)
 
 Return a typed Tables.jl-compatible column table for one light step.
 
@@ -320,15 +481,25 @@ second argument to avoid recompiling this identity mapping.
 `par_energy_to_photon` converts absorbed PAR energy flux (W m⁻²) to absorbed
 PPFD (μmol m⁻² s⁻¹). The default `4.57` is the conventional broadband PAR
 factor; supply a spectrum-specific value when available.
+
+Use `outputs=(Leaf=(:aPPFD,), Bud=(:Ri_PAR_0_f, :light_vector))` to return
+one table per requested display type, accessed as `tables.Leaf` and
+`tables.Bud`. Each table retains the identity and radiative area columns.
+Unrequested types still intercept light. Selecting types requires retained
+node metadata. Request vectors at simulation time with
+`light_vector_nodes=(:Bud,)`. Owner vectors use first-order sky PAR power
+weights. An owner that spans multiple types must be read at component level.
 """
 function component_values(
     step::LightStepResult;
     level::Symbol=:component,
     par_energy_to_photon::Real=4.57,
+    outputs=nothing,
 )
     metadata = _component_metadata(step)
     conversion = _validated_par_energy_to_photon(par_energy_to_photon)
     if level === :component
+        outputs === nothing || return _component_tables_by_type(step, metadata, outputs, conversion, nothing)
         columns = _new_light_metric_columns(length(metadata.node_id))
         _fill_component_metric_columns!(columns, step, metadata)
         _derive_light_coupling_columns!(columns, conversion)
@@ -345,6 +516,7 @@ function component_values(
             step,
             CompiledComponentAggregation(metadata);
             par_energy_to_photon=par_energy_to_photon,
+            outputs=outputs,
         )
     end
     throw(ArgumentError("level must be :component or :source_owner; got $(repr(level))."))
@@ -354,12 +526,17 @@ function component_values(
     step::LightStepResult,
     aggregation::CompiledComponentAggregation;
     par_energy_to_photon::Real=4.57,
+    outputs=nothing,
 )
     metadata = _component_metadata(step)
     metadata === aggregation.metadata || throw(ArgumentError(
         "The compiled component aggregation belongs to another scene generation. " *
         "Rebuild it from this result's component metadata.",
     ))
+    if outputs !== nothing
+        conversion = _validated_par_energy_to_photon(par_energy_to_photon)
+        return _component_tables_by_type(step, metadata, outputs, conversion, aggregation)
+    end
     table = merge(
         (
             source_owner=aggregation.owner_keys,
@@ -515,6 +692,23 @@ function _component_display_type(scene::PlantGeom.SceneGeometry, models::LightMo
     _scene_display_type(scene, models, nid)
 end
 
+function _selected_csv_metrics!(row, step, sky, nid, names, selection)
+    maps = _light_budget_maps(step)
+    for metric in selection.metrics
+        metric === :area && continue # Already present in the geometry columns.
+        value = metric in names ?
+            _selected_component_metric(step, maps, sky, nid, metric, selection.conversion) :
+            missing
+        if metric === :light_vector
+            for (j, label) in enumerate(("light_vector_x", "light_vector_y", "light_vector_z"))
+                row[label] = value === missing ? missing : value[j]
+            end
+        else
+            row[String(metric)] = value
+        end
+    end
+end
+
 function _component_rows_for_step(
     sim::LightSimulation,
     step::LightStepResult,
@@ -522,13 +716,20 @@ function _component_rows_for_step(
     metadata,
     order;
     include_scattering_columns::Bool,
+    selection=nothing,
 )
     scene = sim.scene
     models = sim.models
     options = sim.options
-    sky_fraction = _component_sky_fraction_per_node(scene, models, step, options, metadata.node_id)
+    sky_fraction = if selection === nothing || :sky_fraction in selection.metrics
+        _component_sky_fraction_per_node(scene, models, step, options, metadata.node_id)
+    end
     rows = OrderedDict{String,Any}[]
     for i in order
+        if selection !== nothing
+            names = get(selection.by_type, metadata.type[i], nothing)
+            names === nothing && continue
+        end
         nid = metadata.node_id[i]
         barycenter = _scene_barycenter(scene, nid, (NaN, NaN, NaN))
         row = OrderedDict{String,Any}(
@@ -543,14 +744,19 @@ function _component_rows_for_step(
             "type" => isempty(metadata.type[i]) ? missing : metadata.type[i],
             "area" => _scene_area(scene, nid, 0.0),
             "barycentre_z" => barycenter[3],
-            "sky_fraction" => get(sky_fraction, nid, 0.0),
-            "Ri_PAR_0_f" => get(step.budget.incident_flux.initial.par, nid, 0.0),
-            "Ri_NIR_0_f" => get(step.budget.incident_flux.initial.nir, nid, 0.0),
-            "Ri_PAR_0_q" => get(step.budget.incident_energy.initial.par, nid, 0.0),
-            "Ri_NIR_0_q" => get(step.budget.incident_energy.initial.nir, nid, 0.0),
-            "Ra_PAR_0_q" => get(step.budget.absorbed_energy.initial.par, nid, 0.0),
-            "Ra_NIR_0_q" => get(step.budget.absorbed_energy.initial.nir, nid, 0.0),
         )
+        if selection !== nothing
+            _selected_csv_metrics!(row, step, sky_fraction, nid, names, selection)
+            push!(rows, row)
+            continue
+        end
+        row["sky_fraction"] = get(sky_fraction, nid, 0.0)
+        row["Ri_PAR_0_f"] = get(step.budget.incident_flux.initial.par, nid, 0.0)
+        row["Ri_NIR_0_f"] = get(step.budget.incident_flux.initial.nir, nid, 0.0)
+        row["Ri_PAR_0_q"] = get(step.budget.incident_energy.initial.par, nid, 0.0)
+        row["Ri_NIR_0_q"] = get(step.budget.incident_energy.initial.nir, nid, 0.0)
+        row["Ra_PAR_0_q"] = get(step.budget.absorbed_energy.initial.par, nid, 0.0)
+        row["Ra_NIR_0_q"] = get(step.budget.absorbed_energy.initial.nir, nid, 0.0)
         if include_scattering_columns
             row["Ri_PAR_f"] = get(step.budget.incident_flux.total.par, nid, 0.0)
             row["Ri_NIR_f"] = get(step.budget.incident_flux.total.nir, nid, 0.0)
@@ -568,7 +774,7 @@ _component_steps(step::LightStepResult) = LightStepResult[step]
 _component_steps(series) = collect(series)
 
 """
-    write_component_values(path::AbstractString, sim::LightSimulation, series; step_index_base::Integer=1)
+    write_component_values(path, sim, series; step_index_base=1, outputs=nothing, par_energy_to_photon=4.57)
 
 Write an ARCHIMED-style `component_values.csv` file from already-computed
 [`LightStepResult`](@ref) values.
@@ -595,17 +801,32 @@ Arguments:
 Keywords:
 
 - `step_index_base`: first step number written to the CSV. The default is `1`.
+- `outputs` accepts the same per-type metric tuples as [`component_values`](@ref).
+  The CSV retains identity and geometry columns and includes only selected
+  types. A metric not requested for a row's type is left blank. The three
+  components of `light_vector` use the suffixes `_x`, `_y`, `_z`.
+- `par_energy_to_photon` sets the conversion factor when selecting `aPPFD`.
 """
 function write_component_values(
     path::AbstractString,
     sim::LightSimulation,
     series;
     step_index_base::Integer=1,
+    outputs=nothing,
+    par_energy_to_photon::Real=4.57,
 )
     steps = _component_steps(series)
     all(step -> step isa LightStepResult, steps) ||
         throw(ArgumentError("series must be a LightStepResult or a collection of LightStepResult values"))
 
+    selection = if outputs !== nothing
+        _validate_type_outputs(outputs)
+        (
+            by_type=Dict(String(name) => outputs[name] for name in keys(outputs)),
+            metrics=unique(Symbol[m for names in outputs for m in names]),
+            conversion=_validated_par_energy_to_photon(par_energy_to_photon),
+        )
+    end
     parent = dirname(String(path))
     if !isempty(parent) && parent != "."
         mkpath(parent)
@@ -632,9 +853,13 @@ function write_component_values(
                 metadata,
                 order;
                 include_scattering_columns=include_scattering_columns,
+                selection=selection,
             ),
         )
     end
+    selection !== nothing && isempty(rows) && throw(ArgumentError(
+        "No scene components matched the requested output types.",
+    ))
     CSV.write(path, rows; delim=';')
     return path
 end

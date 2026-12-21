@@ -190,6 +190,39 @@ end
     end
 end
 
+@testitem "Component CSV selects metrics by display type" tags=[:component_csv, :fast] setup=[ComponentCSVHelper] begin
+    using ArchimedLight
+    using CSV
+    using Tables
+    sim = LightSimulation(ComponentCSVHelper.csv_scene(), ComponentCSVHelper.csv_models();
+        options=ComponentCSVHelper.csv_options())
+    sky = SkyState(180.0, 90.0, 100.0, 50.0, 0.5, 0.5)
+    step = run_light(sim, sky; step_duration_seconds=60., light_vector_nodes=(:Leaf,))
+    outputs = (Leaf=(:aPPFD, :light_vector), Cobblestone=(:Ri_PAR_0_f,))
+    mktempdir() do directory
+        path = joinpath(directory, "selected.csv")
+        write_component_values(path, sim, step; outputs, par_energy_to_photon=5.)
+        rows = Tables.rowtable(CSV.File(path; delim=';'))
+        @test [r.node_id for r in rows] == [2, 5, 4, 6, 3, 1]
+        @test !hasproperty(first(rows), :sky_fraction)
+        @test !hasproperty(first(rows), :Ra_NIR_0_q)
+        for r in rows
+            if r.type == "Leaf"
+                @test r.aPPFD ≈ 5 * step.budget.absorbed_flux.total.par[r.node_id]
+                @test [r.light_vector_x, r.light_vector_y, r.light_vector_z] ≈ step.light_vector[r.node_id]
+                @test ismissing(r.Ri_PAR_0_f)
+            else
+                @test ismissing(r.aPPFD) && ismissing(r.light_vector_z)
+                @test r.Ri_PAR_0_f == step.budget.incident_flux.initial.par[r.node_id]
+            end
+        end
+        write_component_values(path, sim, step; outputs=(Leaf=(:Ra_SW_f,),))
+        leaves = Tables.rowtable(CSV.File(path; delim=';'))
+        @test [r.node_id for r in leaves] == [4, 6, 3, 1]
+        @test_throws ArgumentError write_component_values(path, sim, step; outputs=(Leaf=(:wrong,),))
+    end
+end
+
 @testitem "Component CSV supports scenes without MTG metadata" tags=[:component_csv, :fast] setup=[ComponentCSVHelper] begin
     using ArchimedLight
     using CSV

@@ -305,6 +305,9 @@ end
     @test PlantSimEngine.outputs_(trait_kernel) == archimed_light_outputs()
     @test PlantSimEngine.outputs(trait_kernel) == H.COUPLING_NAMES
     @test_throws ArgumentError archimed_light_outputs(:unknown)
+    @test_throws ArgumentError archimed_light_outputs(())
+    @test_throws ArgumentError archimed_light_outputs((:area, :area))
+    @test_throws ArgumentError archimed_light_outputs((:unknown,))
     @test_throws ArgumentError ArchimedLightModel(
         LightSimulation(scene, models; options=options);
         output_schema=:unknown,
@@ -824,6 +827,107 @@ end
     end
 end
 
+@testitem "Selected light outputs reach different organ types from one scene" tags = [:plantsimengine, :fast] setup = [ArchimedLightPlantSimEngineTestSupport] begin
+    using ArchimedLight
+    using PlantSimEngine
+
+    const H = ArchimedLightPlantSimEngineTestSupport
+    scene, models, options = H.light_fixture(2)
+    light = LightSimulation(scene, models; options=options)
+    reference = component_values(run_light(light, H.sky(); step_duration_seconds=60.0))
+    destination(owner) = owner.source_instance_id == 1 ? :leaf : :bud
+    leaf_row = only(findall(==(:leaf), destination.(reference.source_owner)))
+    bud_row = only(findall(==(:bud), destination.(reference.source_owner)))
+    names = (:aPPFD, :Ra_SW_f, :Ri_PAR_0_f, :light_vector, :area)
+    kernel = ArchimedLightModel(light; output_schema=names, object_resolver=destination)
+    @test keys(archimed_light_outputs(names)) == names
+    @test keys(variable_contracts(kernel)) == (:aPPFD, :Ra_SW_f, :area, :light_vector)
+    writer = ModelSpec(
+        kernel; name=:archimed_light, on=One(scale=:Scene),
+        outputs_to=(
+            OutputTo(Many(scale=:Leaf, within=SceneScope()); vars=(:aPPFD, :Ra_SW_f)),
+            OutputTo(Many(scale=:Bud, within=SceneScope()); vars=(:Ri_PAR_0_f, :light_vector)),
+            OutputTo(Many(scale=(:Leaf, :Bud), within=SceneScope()); vars=(:area,)),
+        ),
+    )
+    runtime = CompositeModel(
+        PlantSimEngine.Object(:scene; scale=:Scene),
+        PlantSimEngine.Object(:bud; scale=:Bud, parent=:scene),
+        PlantSimEngine.Object(:leaf; scale=:Leaf, parent=:scene);
+        applications=(writer,), environment=H.forcing(),
+    )
+    simulation = run!(runtime; outputs=:none)
+    leaf = final_state(simulation, :leaf)
+    bud = final_state(simulation, :bud)
+    @test leaf.aPPFD ≈ reference.aPPFD[leaf_row]
+    @test leaf.Ra_SW_f ≈ reference.Ra_SW_f[leaf_row]
+    @test leaf.area ≈ reference.radiative_mesh_area[leaf_row]
+    @test bud.area ≈ reference.radiative_mesh_area[bud_row]
+    @test bud.Ri_PAR_0_f ≈ reference.Ri_PAR_0_f[bud_row]
+    @test bud.light_vector ≈ [0.0, 0.0, 1.0] atol=1e-8
+    @test !hasproperty(leaf, :light_vector)
+    @test !hasproperty(bud, :aPPFD)
+    @test !light.options.include_sky_fraction
+    cache = kernel.runtime_cache
+    @test keys(cache.columns) == names
+    @test cache.mappings.aPPFD === cache.mappings.Ra_SW_f
+    @test cache.mappings.light_vector.metadata.node_id == [reference.node_id[bud_row]]
+    continue!(simulation)
+    @test kernel.runtime_cache === cache
+    @test final_state(simulation, :bud).light_vector ≈ [0.0, 0.0, 1.0] atol=1e-8
+end
+
+@testitem "Selected scalar outputs aggregate all components of an organ" tags = [:plantsimengine, :fast] setup = [ArchimedLightPlantSimEngineTestSupport] begin
+    using ArchimedLight
+    using PlantSimEngine
+
+    const H = ArchimedLightPlantSimEngineTestSupport
+    scene, models, options = H.light_fixture(2)
+    light = LightSimulation(scene, models; options=options)
+    names = (:area, :Ra_PAR_q, :Ri_PAR_f, :sky_fraction)
+    kernel = ArchimedLightModel(light; output_schema=names, object_resolver=_ -> :leaf)
+    simulation = run!(H.object_runtime(kernel, (:leaf,)); outputs=:none)
+    @test light.options.include_sky_fraction
+    @test isnothing(kernel.runtime_cache.power_scratch)
+    @test isnothing(kernel.runtime_cache.shortwave_scratch)
+    status = final_state(simulation, :leaf)
+    step = run_light(light, H.sky(); step_duration_seconds=60.0)
+    reference = component_values(step)
+    areas = reference.radiative_mesh_area
+    fractions = [step.sky_fraction[id] for id in reference.node_id]
+    @test status.area ≈ sum(areas)
+    @test status.Ra_PAR_q ≈ sum(reference.Ra_PAR_q)
+    @test status.Ri_PAR_f ≈ sum(areas .* reference.Ri_PAR_f) / sum(areas)
+    @test status.sky_fraction ≈ sum(areas .* fractions) / sum(areas)
+    @test !hasproperty(status, :aPPFD)
+end
+
+@testitem "Selected outputs check all destination types before writing" tags = [:plantsimengine, :fast] setup = [ArchimedLightPlantSimEngineTestSupport] begin
+    using ArchimedLight
+    using PlantSimEngine
+
+    const H = ArchimedLightPlantSimEngineTestSupport
+    scene, models, options = H.light_fixture()
+    kernel = ArchimedLightModel(
+        LightSimulation(scene, models; options=options);
+        output_schema=(:aPPFD, :area), object_resolver=_ -> :leaf,
+    )
+    # This triangle has an area of 0.5 m². An integer status field cannot
+    # store that value, so the first selected output must also stay untouched.
+    runtime = CompositeModel(
+        PlantSimEngine.Object(:scene; scale=:Scene),
+        PlantSimEngine.Object(
+            :leaf; scale=:Leaf, parent=:scene,
+            status=PlantSimEngine.Status(aPPFD=-1.0, area=-1),
+        );
+        applications=(H.light_application(kernel),), environment=H.forcing(),
+    )
+    @test_throws InexactError run!(runtime; outputs=:none)
+    leaf = model_object(runtime, :leaf).status
+    @test leaf.aPPFD == -1.0
+    @test leaf.area == -1
+end
+
 @testitem "Sky visibility reaches organs in both schemas, including darkness and option refresh" tags = [:plantsimengine, :fast] setup = [ArchimedLightPlantSimEngineTestSupport] begin
     using ArchimedLight
     using PlantSimEngine
@@ -918,7 +1022,7 @@ end
     cache = kernel.runtime_cache
     before = H.status_values(final_state(simulation, :leaf), H.COUPLING_NAMES)
     ext = Base.get_extension(ArchimedLight, :ArchimedLightPlantSimEngineExt)
-    node_id = only(cache.selected_metadata.node_id)
+    node_id = only(cache.mappings.metadata.node_id)
 
     # No targets are supplied: every malformed result must fail before the
     # publication function can reach assign_outputs!.

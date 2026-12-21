@@ -895,6 +895,7 @@ function _stream_first_order_with_scattering_topology(
     turtle::TurtleGrid,
     fluxes::DirectionalFluxes,
     options::LightOptions,
+    directional=nothing,
 )
     geometry = prepared.geometry
     projected_area_per_node = zeros(Float64, length(geometry.node_ids))
@@ -925,6 +926,7 @@ function _stream_first_order_with_scattering_topology(
         _accumulate_projection_hits!(hits_per_node, projection, geometry)
 
         par_flux = fluxes.par[k]
+        _accumulate_direction!(directional, sector, par_flux, visible_area)
         nir_flux = options.nir_interception ? fluxes.nir[k] : 0.0
         if par_flux != 0.0 || nir_flux != 0.0
             @inbounds for idx in eachindex(visible_area)
@@ -3536,6 +3538,7 @@ end
     turtle::TurtleGrid,
     fluxes::DirectionalFluxes,
     extra_irr::Dict{String,Float64},
+    directional=nothing,
 )
     scene, models, options = cache.scene, cache.models, cache.options
     prepared = cache.prepared
@@ -3545,7 +3548,7 @@ end
     if ib isa RasterCPUBackend && options.scattering && isempty(extra_irr)
         prepared === nothing && (prepared = _prepare_interception_data(scene, models, options; include_budget_maps=true))
         first, scattering_topology =
-            _stream_first_order_with_scattering_topology(prepared, scene, models, turtle, fluxes, options)
+            _stream_first_order_with_scattering_topology(prepared, scene, models, turtle, fluxes, options, directional)
     elseif ib isa RasterCPUBackend && (options.scattering || !isempty(extra_irr))
         prepared === nothing && (prepared = _prepare_interception_data(scene, models, options; include_budget_maps=true))
         responses_cache = _build_sector_responses(prepared, scene, models, turtle, options)
@@ -3561,6 +3564,10 @@ end
                          _rastergpu_scene_data(prepared, ib.config) :
                          cache.rastergpu_data
         first = compute_first_order(rastergpu_data, turtle, fluxes, options)
+    elseif ib isa RasterCPUBackend
+        # The simulation already prepared the CPU scene. Reuse it for both
+        # variants so requesting directions changes only the accumulation.
+        first = _compute_first_order(prepared, turtle, fluxes, options; directional)
     else
         first = compute_first_order(scene, models, turtle, fluxes, options; backend=ib)
     end
@@ -3585,6 +3592,7 @@ end
     extra_irr::Dict{String,Float64},
     extra_emitter_escaped_power::Dict{String,Dict{Int,Float64}},
     step_duration_seconds::Real,
+    directional=nothing,
 )
     scene, models, options = cache.scene, cache.models, cache.options
     budget = integrate_light(
@@ -3611,6 +3619,7 @@ end
             prepared=prepared,
             responses_cache=responses_cache,
         ) : nothing
+    vectors, powers = _finish_directions(directional, responses_cache, turtle, fluxes)
     return LightStepResult(
         sky,
         turtle,
@@ -3623,12 +3632,15 @@ end
         cache.render_geometry,
         cache.node_metadata,
         cache.component_metadata,
+        vectors,
+        powers,
     )
 end
 
 function _run_light_step_cached(
     cache::LightSimulationCache,
     meteo_row;
+    light_vector_nodes=nothing,
     use_full_response::Bool=(cache.mode != :topology_fallback),
     check_boundaries::Bool=cache.options.check_meteo_boundaries,
     resolved_step::Union{Nothing,ResolvedMeteoStep}=nothing,
@@ -3637,6 +3649,7 @@ function _run_light_step_cached(
     models = cache.models
     options = cache.options
     ib = cache.resolved_interception_backend
+    directional = _directional_par(cache, light_vector_nodes)
     nir_interception = _nir_interception_enabled_local(options)
     nir_scattering = _nir_scattering_enabled_local(options) && nir_interception
     resolved =
@@ -3689,7 +3702,7 @@ function _run_light_step_cached(
         # backend work at runtime. Keep expensive abstract device-array subtype
         # comparisons out of the orchestrator on Julia 1.12 with CUDA loaded.
         interception = Base.inferencebarrier(_uncached_step_interception)(
-            cache, ib, turtle, fluxes, extra_irr,
+            cache, ib, turtle, fluxes, extra_irr, directional,
         )::_LightStepInterception
         first = interception.first
         prepared = interception.prepared
@@ -3734,6 +3747,7 @@ function _run_light_step_cached(
         cache, sky, turtle, fluxes, first, scat, prepared, responses_cache,
         extra_0_q, extra_q, extra_irr, extra_emitter_escaped_power,
         resolved.duration_seconds,
+        directional,
     )
 end
 
@@ -3741,12 +3755,14 @@ function _run_light_sky_cached(
     cache::LightSimulationCache,
     sky::SkyState;
     step_duration_seconds::Real,
+    light_vector_nodes=nothing,
     use_full_response::Bool=(cache.mode != :topology_fallback),
 )
     scene = cache.scene
     models = cache.models
     options = cache.options
     ib = cache.resolved_interception_backend
+    directional = _directional_par(cache, light_vector_nodes)
     nir_interception = _nir_interception_enabled_local(options)
     nir_scattering = _nir_scattering_enabled_local(options) && nir_interception
     nir_interception || (sky = _disable_nir_sky_local(sky))
@@ -3769,7 +3785,7 @@ function _run_light_sky_cached(
         scat = _assemble_cached_scattering(cache, entry, fluxes, nir_scattering)
     else
         interception = Base.inferencebarrier(_uncached_step_interception)(
-            cache, ib, turtle, fluxes, extra_irr,
+            cache, ib, turtle, fluxes, extra_irr, directional,
         )::_LightStepInterception
         first = interception.first
         prepared = interception.prepared
@@ -3813,6 +3829,7 @@ function _run_light_sky_cached(
         cache, sky, turtle, fluxes, first, scat, prepared, responses_cache,
         extra_0_q, extra_q, extra_irr, extra_emitter_escaped_power,
         Float64(step_duration_seconds),
+        directional,
     )
 end
 
@@ -3839,6 +3856,7 @@ function _run_light_series_resolved(
     cache::LightSimulationCache,
     rows_eff::PlantMeteo.TimeStepTable,
     resolved_steps::Vector{ResolvedMeteoStep};
+    light_vector_nodes=nothing,
     use_full_response::Bool=(cache.mode != :topology_fallback),
     check_boundaries::Bool=cache.options.check_meteo_boundaries,
 )
@@ -3863,6 +3881,7 @@ function _run_light_series_resolved(
         out[i] = _run_light_step_cached(
             cache,
             row;
+            light_vector_nodes,
             use_full_response=use_full_response,
             check_boundaries=check_boundaries,
             resolved_step=resolved_steps[i],
@@ -3883,6 +3902,7 @@ end
 function _run_light_series_sim(
     sim::LightSimulation,
     meteo;
+    light_vector_nodes=nothing,
     check_boundaries::Bool=sim.options.check_meteo_boundaries,
 )
     meteo_local = meteo isa PlantMeteo.TimeStepTable ? meteo : _as_plantmeteo_table(meteo)
@@ -3897,13 +3917,14 @@ function _run_light_series_sim(
         cache,
         rows_eff,
         resolved_steps;
+        light_vector_nodes,
         use_full_response=_use_full_response_for_sim(sim, cache),
         check_boundaries=check_boundaries,
     )
 end
 
 """
-    run_light(sim, meteo_or_row; check_boundaries=sim.options.check_meteo_boundaries)
+    run_light(sim, meteo_or_row; light_vector_nodes=nothing, check_boundaries=sim.options.check_meteo_boundaries)
 
 Run one light step for a meteo row, or a full series for a meteo table.
 
@@ -3918,16 +3939,23 @@ Keywords:
 
 - `check_boundaries`: check physical ranges for used meteo values. Derivability
   and conflicting-input checks are always performed.
+- `light_vector_nodes` selects receivers for the PAR-weighted mean direction
+  towards the visible sky and sun on the raster CPU backend. Use a tuple of
+  organ types such as `(:Bud,)`, a collection of geometry node IDs or `:all`.
+  By default the solver skips this calculation. All organs still contribute
+  to the light balance. See [`LightStepResult`](@ref) for the returned maps.
 """
 function run_light(
     sim::LightSimulation,
     meteo_or_row;
+    light_vector_nodes=nothing,
     check_boundaries::Bool=sim.options.check_meteo_boundaries,
 )
     if _is_meteo_series_input(meteo_or_row)
         return _run_light_series_sim(
             sim,
             meteo_or_row;
+            light_vector_nodes,
             check_boundaries=check_boundaries,
         )
     end
@@ -3940,6 +3968,7 @@ function run_light(
     return _run_light_step_cached(
         cache,
         meteo_or_row;
+        light_vector_nodes,
         use_full_response=_use_full_response_for_sim(sim, cache),
         check_boundaries=check_boundaries,
         resolved_step=resolved,
@@ -3947,7 +3976,7 @@ function run_light(
 end
 
 """
-    run_light(sim, sky::SkyState; step_duration_seconds)
+    run_light(sim, sky::SkyState; step_duration_seconds, light_vector_nodes=nothing)
 
 Run one light step from an already computed sky state. The step duration is
 required because there is no meteo row from which to infer it.
@@ -3962,8 +3991,9 @@ Keywords:
 
 - `step_duration_seconds`: duration of the step in seconds. This is required
   for energy integration.
+- `light_vector_nodes` uses the same receiver selection as the meteo method.
 """
-function run_light(sim::LightSimulation, sky::SkyState; step_duration_seconds=nothing)
+function run_light(sim::LightSimulation, sky::SkyState; step_duration_seconds=nothing, light_vector_nodes=nothing)
     if step_duration_seconds === nothing
         error("run_light(sim, sky::SkyState) requires `step_duration_seconds`, for example `run_light(sim, sky; step_duration_seconds=1800.0)`.")
     end
@@ -3971,6 +4001,7 @@ function run_light(sim::LightSimulation, sky::SkyState; step_duration_seconds=no
     return _run_light_sky_cached(
         cache,
         sky;
+        light_vector_nodes,
         step_duration_seconds=step_duration_seconds,
         use_full_response=_use_full_response_for_sim(sim, cache),
     )
@@ -4019,7 +4050,7 @@ function _sky_series_durations(skies::AbstractVector{<:SkyState}, step_duration_
 end
 
 """
-    run_light(sim, skies::AbstractVector{<:SkyState}; step_duration_seconds)
+    run_light(sim, skies::AbstractVector{<:SkyState}; step_duration_seconds, light_vector_nodes=nothing)
 
 Run a series of already computed sky states. The step duration is required
 because sky states do not contain timing metadata.
@@ -4040,6 +4071,7 @@ function run_light(
     sim::LightSimulation,
     skies::AbstractVector{<:SkyState};
     step_duration_seconds=nothing,
+    light_vector_nodes=nothing,
 )
     durations = _sky_series_durations(skies, step_duration_seconds)
     cache = _ensure_light_cache!(sim)
@@ -4063,6 +4095,7 @@ function run_light(
         out[i] = _run_light_sky_cached(
             cache,
             sky;
+            light_vector_nodes,
             step_duration_seconds=duration,
             use_full_response=use_full_response,
         )
@@ -4097,6 +4130,7 @@ function run_light_step(
     interception_backend=:raster_cpu,
     scattering_mode::Symbol=:raycast,
     scattering_backend::Union{Nothing,ScatteringBackend}=nothing,
+    light_vector_nodes=nothing,
     check_boundaries::Bool=options.check_meteo_boundaries,
 )
     resolved = _resolved_meteo_step_or_error(
@@ -4116,6 +4150,7 @@ function run_light_step(
     return _run_light_step_cached(
         cache,
         meteo_row;
+        light_vector_nodes,
         use_full_response=false,
         check_boundaries=check_boundaries,
         resolved_step=resolved,
@@ -4125,6 +4160,7 @@ end
 function run_light_step(
     cache::LightSimulationCache,
     meteo_row;
+    light_vector_nodes=nothing,
     check_boundaries::Bool=cache.options.check_meteo_boundaries,
 )
     resolved = _resolved_meteo_step_or_error(
@@ -4135,6 +4171,7 @@ function run_light_step(
     return _run_light_step_cached(
         cache,
         meteo_row;
+        light_vector_nodes,
         check_boundaries=check_boundaries,
         resolved_step=resolved,
     )
@@ -4157,6 +4194,7 @@ function run_light_series(
     interception_backend=:raster_cpu,
     scattering_mode::Symbol=:raycast,
     scattering_backend::Union{Nothing,ScatteringBackend}=nothing,
+    light_vector_nodes=nothing,
     check_boundaries::Bool=options.check_meteo_boundaries,
 )
     rows_eff, resolved_steps = _prepare_meteo_for_series(
@@ -4178,6 +4216,7 @@ function run_light_series(
             cache,
             rows_eff,
             resolved_steps;
+            light_vector_nodes,
             check_boundaries=check_boundaries,
         )
     end
@@ -4195,6 +4234,7 @@ function run_light_series(
         cache,
         rows_eff,
         resolved_steps;
+        light_vector_nodes,
         check_boundaries=check_boundaries,
     )
 end
@@ -4202,6 +4242,7 @@ end
 function run_light_series(
     cache::LightSimulationCache,
     meteo::PlantMeteo.TimeStepTable;
+    light_vector_nodes=nothing,
     check_boundaries::Bool=cache.options.check_meteo_boundaries,
 )
     rows_eff, resolved_steps = _prepare_meteo_for_series(
@@ -4214,6 +4255,7 @@ function run_light_series(
         cache,
         rows_eff,
         resolved_steps;
+        light_vector_nodes,
         check_boundaries=check_boundaries,
     )
 end
@@ -4221,14 +4263,16 @@ end
 function run_light_series(
     cache::LightSimulationCache,
     meteo;
+    light_vector_nodes=nothing,
     check_boundaries::Bool=cache.options.check_meteo_boundaries,
 )
     Tables.istable(typeof(meteo)) || error("Unsupported meteo input: expected PlantMeteo.TimeStepTable or a Tables.jl-compatible table.")
     meteo isa PlantMeteo.TimeStepTable &&
-        return run_light_series(cache, meteo; check_boundaries=check_boundaries)
+        return run_light_series(cache, meteo; light_vector_nodes, check_boundaries=check_boundaries)
     return run_light_series(
         cache,
         _as_plantmeteo_table(meteo);
+        light_vector_nodes,
         check_boundaries=check_boundaries,
     )
 end
@@ -4241,6 +4285,7 @@ function run_light_series(
     interception_backend=:raster_cpu,
     scattering_mode::Symbol=:raycast,
     scattering_backend::Union{Nothing,ScatteringBackend}=nothing,
+    light_vector_nodes=nothing,
     check_boundaries::Bool=options.check_meteo_boundaries,
 )
     Tables.istable(typeof(meteo)) || error("Unsupported meteo input: expected PlantMeteo.TimeStepTable or a Tables.jl-compatible table.")
@@ -4250,6 +4295,7 @@ function run_light_series(
             models,
             meteo,
             options;
+            light_vector_nodes,
             interception_backend=interception_backend,
             scattering_mode=scattering_mode,
             scattering_backend=scattering_backend,
@@ -4260,6 +4306,7 @@ function run_light_series(
         models,
         _as_plantmeteo_table(meteo),
         options;
+        light_vector_nodes,
         interception_backend=interception_backend,
         scattering_mode=scattering_mode,
         scattering_backend=scattering_backend,

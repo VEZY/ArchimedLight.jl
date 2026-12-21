@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- Select metrics by organ type for component tables and CSV exports. In
+  PlantSimEngine, route different sets of variables to different organs
+  using an explicit `ArchimedLightModel` output schema and `OutputTo`.
+- Request `light_vector` on selected receivers in raster CPU simulations.
+  The vector averages visible sun and sky directions weighted by incident
+  PAR power. Existing simulations skip this calculation by default.
+
 ### Dependencies
 
 - Support PlantGeom 0.21 alongside 0.20. Tests and documentation use the 0.21 series.

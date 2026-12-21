@@ -121,18 +121,48 @@ For example, multiplying an absorbed irradiance by `area` gives absorbed
 power. Ground-area canopy outputs remain different: Beer-Lambert outputs
 still need the appropriate LAI conversion before coupling to leaf physiology.
 
-Leaf-scale energy balance and photosynthesis should use the canonical
-`Many(scale=:Leaf)` destination above. If another radiative process genuinely
-owns outputs on internodes, select those organs explicitly with
-`Many(scale=(:Leaf, :Internode), within=SceneScope())`; exact coverage then
-applies to both scales.
+## Choose different outputs for leaves and buds
+
+A leaf model may need absorbed light for photosynthesis while a growing bud
+needs the amount and direction of incoming light. One scene calculation can
+supply both. For a scene with geometrized leaves and buds, replace the writer
+in the first example with this one.
+
+```julia
+light_kernel = ArchimedLightModel(
+    light_sim;
+    output_schema=(:aPPFD, :Ri_PAR_0_f, :light_vector, :area),
+)
+
+light_application = ModelSpec(
+    light_kernel; name=:archimed_light, on=One(scale=:Scene),
+    outputs_to=(
+        OutputTo(Many(scale=:Leaf, within=SceneScope()); vars=(:aPPFD,)),
+        OutputTo(Many(scale=:Bud, within=SceneScope()); vars=(:Ri_PAR_0_f, :light_vector)),
+        OutputTo(Many(scale=(:Leaf, :Bud), within=SceneScope()); vars=(:area,)),
+    ),
+)
+```
+
+Bind each variable once. The last selector gives both organs their surface
+area. The entire scene still determines shading. Only the buds accumulate
+directional information. Each bud needs a radiative surface, which can be a virtual sensor
+mapped to its PlantSimEngine object.
+
+Read `Ri_PAR_0_f` for first-order incident PAR irradiance in W m⁻² and
+`light_vector` for the direction toward the visible sun and sky. This
+dimensionless vector averages unit directions weighted by incident sky PAR
+power across the organ's surfaces. It approaches unit length for light from
+one direction and is zero in darkness. It excludes scattering and artificial
+emitters and requires the raster CPU backend.
 
 ## Choose the output schema
 
 `archimed_light_outputs` returns the `Distributed(Default(value))` declarations
-used by `PlantSimEngine.outputs_` for the chosen model schema. The application
-only selects destinations; defaults and types belong to the model. Two schemas
-are available.
+used by `PlantSimEngine.outputs_` for the chosen model schema. Use the
+`:coupling` or `:full` preset when all variables share the same destinations.
+A tuple selects any subset of the full schema and optionally `:light_vector`.
+Neither preset requests directional accumulation.
 
 The default `:coupling` schema keeps the hot publication path compact:
 
@@ -198,9 +228,9 @@ or unknown distributed variables are rejected before the light calculation.
 
 ### Sky visibility
 
-Both output schemas publish `sky_fraction` for every selected organ by
-default. Construct `ArchimedLightModel` normally; no `LightOptions` setting or
-separate leaf sky-view value is needed for Monteith. The scene model produces
+Both presets publish `sky_fraction` for every selected organ. In a custom
+schema, include `:sky_fraction` for organs that use Monteith. The adapter
+enables sky visibility automatically when requested. The scene model produces
 `sky_fraction` even when incident shortwave radiation is zero.
 
 ArchimedLight calculates each component's value from its visible projected
@@ -391,7 +421,7 @@ raw_shortwave = last(outputs(simulation)[
 )
 ```
 
-For large canopies, prefer the `:coupling` schema unless the full diagnostic
-budget is actually consumed. Recompile the mapping only at a real scene or
-topology lifecycle barrier; do not rebuild selectors or perform an MTG join in
-the per-step path.
+For large canopies, select the variables your downstream models consume.
+The adapter shares the mapping across variables with identical destination
+IDs and order. To select columns in standalone Julia tables or CSV files,
+see [Outputs](outputs.md).
