@@ -61,7 +61,7 @@ mean of `LightStepResult.sky_fraction` over each organ's components. This
 preserves the solver's existing mean-visible-projected-area convention without
 rescaling it. It remains available under zero incident radiation.
 
-`light_vector` requires the raster CPU backend. It is a dimensionless
+`light_vector` works with CPU and GPU raster backends. It is a dimensionless
 `SVector{3,Float64}` pointing toward the visible sun and sky in scene
 coordinates. It averages directions over the organ's components using
 incident direct and diffuse sky PAR power as weights. Its norm reflects

@@ -37,7 +37,8 @@
             capacities = (length(data.counts_dev), length(data.tile_counts_dev))
             active = data.active_plotbox.nx * data.active_plotbox.ny
             @test all(iszero, @view data.counts_dev[(active + 1):end])
-            @test all(!, @view data.overflow_dev[(active + 1):end])
+            @test iszero(only(data.overflow_dev))
+            @test iszero(only(data.tile_overflow_dev))
             @test isapprox(data.active_plotbox.pixel_area * data.projection_area_scale,
                 options.pixel_size^2; atol=1e-15)
         end

@@ -7,9 +7,15 @@
 - Select metrics by organ type for component tables and CSV exports. In
   PlantSimEngine, route different sets of variables to different organs
   using an explicit `ArchimedLightModel` output schema and `OutputTo`.
-- Request `light_vector` on selected receivers in raster CPU simulations.
+- Request `light_vector` on selected receivers in CPU and GPU raster simulations.
   The vector averages visible sun and sky directions weighted by incident
   PAR power. Existing simulations skip this calculation by default.
+
+### Changed
+
+- RasterGPU reuses first-order projections for scattering and transfers fewer
+  intermediate arrays to the host. Projection kernels share a parameter
+  block so the top-hit path fits Metal's argument limit.
 
 ### Dependencies
 

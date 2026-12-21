@@ -43,6 +43,30 @@ step = run_light(sim, first(meteo))
 Replace `MtlArray` with the corresponding array type for another
 KernelAbstractions backend, i.e. `CuArray` for CUDA, `ROCArray` for AMDGPU and `oneArray` for oneAPI.
 
+## Directional light
+
+Select receivers in the same way as for the CPU raster backend.
+
+```julia
+step = run_light(sim, first(meteo); light_vector_nodes=(:Leaf,))
+tables = component_values(step; outputs=(Leaf=(:aPPFD, :light_vector),))
+```
+
+All components participate in shading. The KernelAbstractions kernels reduce
+the visible pixels to projected areas per node. The same Float64 routine on
+the host then integrates the scalar budget and the optional PAR moment for
+the requested receivers. It uses the original sky direction, including for
+finite scenes whose raster coordinates change with each projection.
+Requesting directions adds no device transfer, kernel launch or projection.
+Leaving the option unset skips receiver selection and moment storage.
+
+With GPU scattering, the solver builds transfer links while the first-order
+projection is available. The explicit sun contributes to direct illumination
+only. A standalone scattering solve builds its own projections.
+RasterGPU retains device buffers between steps. The CPU cache of unit sky
+responses is specific to the CPU backend. Compare uncached steps when
+measuring the raster backends against each other.
+
 ## Configuration
 
 `max_hits_per_pixel` bounds the full visibility stack retained for one raster
@@ -99,9 +123,10 @@ compilation settings.
 
 ## Validation
 
-Use `validate=true` while bringing up a new device backend. The native raster
-path compares device projections against the CPU raster reference and reports a
-failure instead of switching backends.
+Check `sim.cache.resolved_interception_backend` after the first step. Active
+opaque facets currently select the CPU implementation. The `validate` field
+alone performs no numerical comparison. Use the parity tests below and check
+the selected device before attributing results to a GPU.
 
 The normal CPU-focused suite also exercises RasterGPU on
 `KernelAbstractions.CPU()`:

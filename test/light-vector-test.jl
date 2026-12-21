@@ -76,3 +76,10 @@ end
         @test iszero(step.directional_par_power[2])
     end
 end
+
+@testitem "RasterGPU directional outputs with KA.CPU" tags=[:fast, :raster_gpu, :light_vector] begin
+    using ArchimedLight
+    import KernelAbstractions
+    include(joinpath(@__DIR__, "gpu", "light-vector.jl"))
+    test_raster_light_vectors(KernelAbstractions.CPU())
+end

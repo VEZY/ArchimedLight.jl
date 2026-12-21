@@ -154,7 +154,7 @@ Read `Ri_PAR_0_f` for first-order incident PAR irradiance in W m⁻² and
 dimensionless vector averages unit directions weighted by incident sky PAR
 power across the organ's surfaces. It approaches unit length for light from
 one direction and is zero in darkness. It excludes scattering and artificial
-emitters and requires the raster CPU backend.
+emitters. Both CPU and GPU raster simulations support this output.
 
 ## Choose the output schema
 

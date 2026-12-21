@@ -10,8 +10,8 @@ end
 _directional_par(cache, ::Nothing) = nothing
 
 function _directional_par(cache, selection)
-    cache.resolved_interception_backend isa RasterCPUBackend || throw(ArgumentError(
-        "light_vector_nodes requires the raster CPU interception backend."))
+    cache.resolved_interception_backend isa Union{RasterCPUBackend,RasterGPUBackend} || throw(ArgumentError(
+        "light_vector_nodes requires a raster CPU or GPU interception backend."))
     geometry = cache.prepared.geometry
     ids = if selection === :all
         copy(geometry.node_ids)
@@ -42,9 +42,9 @@ function _directional_par(cache, selection)
     return _DirectionalPAR(ids, rows, zeros(_LightVector, length(ids)), zeros(length(ids)))
 end
 
-@inline _accumulate_direction!(::Nothing, sector, flux, area) = nothing
+@inline _accumulate_direction!(::Nothing, sector, flux, area, scale) = nothing
 
-function _accumulate_direction!(out::_DirectionalPAR, sector, flux, area)
+function _accumulate_direction!(out::_DirectionalPAR, sector, flux, area, scale)
     iszero(flux) && return
     # TurtleSector also accepts arbitrary coordinate containers. Recover
     # the concrete vector once per sector, outside the receiver loop.
@@ -54,7 +54,7 @@ function _accumulate_direction!(out::_DirectionalPAR, sector, flux, area)
     # Sector weights and incidence angles are already in the flux and the
     # visible projected area. Do not apply a second cosine or solid angle.
     @inbounds for k in eachindex(out.rows)
-        power = flux * area[out.rows[k]]
+        power = flux * (Float64(area[out.rows[k]]) * scale)
         power > 0 || continue
         out.power[k] += power
         out.moments[k] += power * direction
@@ -65,12 +65,12 @@ end
 @inline _finish_directions(::Nothing, responses, turtle, fluxes) = (nothing, nothing)
 
 function _finish_directions(out::_DirectionalPAR, responses, turtle, fluxes)
-    # The streaming CPU path accumulated in the projection loop. Cached
+    # Both streaming paths accumulated in the projection loop. Cached
     # responses can have an unused sun column, so follow the current sky.
     if responses !== nothing
         areas = responses.dense.projected_area_by_sector
         for i in eachindex(fluxes.par)
-            _accumulate_direction!(out, turtle.sectors[i], fluxes.par[i], view(areas, :, i))
+            _accumulate_direction!(out, turtle.sectors[i], fluxes.par[i], view(areas, :, i), 1.0)
         end
     end
     vectors = Dict{Int,_LightVector}()

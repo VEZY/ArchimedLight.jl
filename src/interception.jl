@@ -182,7 +182,7 @@ struct PreparedInterceptionData
     absorption_nir_per_node::Union{Nothing,Dict{Int,Float64}}
 end
 
-mutable struct RasterGPUSceneData{P,B,VX,VY,VZ,F,N,T,M,I,C,S,H,O,G,A,D,K,KC,TC,TF,TO,E,R}
+mutable struct RasterGPUSceneData{P,B,VX,VY,VZ,F,N,T,M,I,C,S,H,O,G,A,SA,D,K,KC,TC,TF,TO,E,R}
     prepared::P
     backend::B
     vertex_x_dev::VX
@@ -203,7 +203,7 @@ mutable struct RasterGPUSceneData{P,B,VX,VY,VZ,F,N,T,M,I,C,S,H,O,G,A,D,K,KC,TC,T
     node_counts_dev::G
     projected_mesh_area_dev::A
     projected_pixels_area_dev::A
-    sector_area_dev::A
+    sector_area_dev::SA
     dense_edge_counts_dev::D
     edge_keys_dev::K
     edge_key_counts_dev::KC
@@ -215,17 +215,15 @@ mutable struct RasterGPUSceneData{P,B,VX,VY,VZ,F,N,T,M,I,C,S,H,O,G,A,D,K,KC,TC,T
     counts_host::Vector{Int32}
     nodes_host::Vector{UInt32}
     heights_host::Vector{Float32}
-    overflow_host::Vector{Bool}
+    overflow_host::Vector{Int32}
     node_counts_host::Vector{Int32}
-    projected_mesh_area_host::Vector{Float32}
-    projected_pixels_area_host::Vector{Float32}
     sector_area_host::Vector{Float32}
     dense_edge_counts_host::E
     edge_keys_host::Vector{UInt64}
     edge_key_counts_host::Vector{Int32}
     edge_compact_host::Vector{UInt64}
     tile_counts_host::Vector{Int32}
-    tile_overflow_host::Vector{Bool}
+    tile_overflow_host::Vector{Int32}
     workgroupsize::Int
     max_hits_per_pixel::Int
     tile_size::Int
@@ -241,7 +239,9 @@ mutable struct RasterGPUSceneData{P,B,VX,VY,VZ,F,N,T,M,I,C,S,H,O,G,A,D,K,KC,TC,T
     vertex_z_host::Vector{Float32}
 end
 
-struct RasterGPUFusedProjectionParams
+# One isbits argument shared by the binning and projection kernels. Passing
+# the scalars separately exceeds Metal's buffer limit in the top-hit kernel.
+struct RasterGPUProjectionParams
     dirx::Float32
     diry::Float32
     dirz::Float32
@@ -253,6 +253,7 @@ struct RasterGPUFusedProjectionParams
     nx::Int
     ny::Int
     n_tiles_x::Int
+    n_tiles_y::Int
     tile_size::Int
     tile_face_capacity::Int
     toricity::Bool
@@ -2545,6 +2546,13 @@ end
     return fld(i, tile_size)
 end
 
+# Keep overflow checks cheap on the successful path. Only an overflow
+# needs the full counts on the host for pixel/tile diagnostics.
+@inline function _rastergpu_flag_overflow!(flag)
+    @inbounds @atomic :monotonic max(flag[1], Int32(1))
+    return nothing
+end
+
 KernelAbstractions.@kernel function _rastergpu_clear_direction_kernel!(
     counts,
     overflow,
@@ -2559,7 +2567,7 @@ KernelAbstractions.@kernel function _rastergpu_clear_direction_kernel!(
     @inbounds begin
         if idx <= n_pixels
             counts[idx] = Int32(0)
-            overflow[idx] = false
+            idx == 1 && (overflow[1] = Int32(0))
         end
         if idx <= n_nodes
             node_counts[idx] = Int32(0)
@@ -2579,7 +2587,7 @@ KernelAbstractions.@kernel function _rastergpu_clear_tile_bins_kernel!(
     @inbounds begin
         if tile_idx <= n_tiles
             tile_counts[tile_idx] = Int32(0)
-            tile_overflow[tile_idx] = false
+            tile_idx == 1 && (tile_overflow[1] = Int32(0))
         end
     end
 end
@@ -2599,24 +2607,12 @@ KernelAbstractions.@kernel function _rastergpu_bin_faces_to_tiles_kernel!(
     face_j,
     face_k,
     face2node_index,
-    dirx::Float32,
-    diry::Float32,
-    dirz::Float32,
-    origin_x::Float32,
-    origin_y::Float32,
-    pix_x::Float32,
-    pix_y::Float32,
-    pixel_area::Float32,
-    nx::Int,
-    ny::Int,
-    n_tiles_x::Int,
-    n_tiles_y::Int,
-    tile_size::Int,
-    tile_face_capacity::Int,
-    toricity::Bool,
+    params::RasterGPUProjectionParams,
 )
     fi = @index(Global, Linear)
     @inbounds begin
+        (; dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y,
+            pixel_area, nx, ny, n_tiles_x, n_tiles_y, tile_size, tile_face_capacity, toricity) = params
         if dirz != 0.0f0
             vi = Int(face_i[fi])
             vj = Int(face_j[fi])
@@ -2687,7 +2683,7 @@ KernelAbstractions.@kernel function _rastergpu_bin_faces_to_tiles_kernel!(
                                 tile_unwrapped_i[candidate_idx] = Int32(tile_i)
                                 tile_unwrapped_j[candidate_idx] = Int32(tile_j)
                             else
-                                tile_overflow[tile_idx] = true
+                                _rastergpu_flag_overflow!(tile_overflow)
                             end
                         end
                     end
@@ -2712,21 +2708,12 @@ KernelAbstractions.@kernel function _rastergpu_bin_faces_to_covered_pixel_tiles_
     face_j,
     face_k,
     face2node_index,
-    dirx::Float32,
-    diry::Float32,
-    dirz::Float32,
-    origin_x::Float32,
-    origin_y::Float32,
-    pix_x::Float32,
-    pix_y::Float32,
-    pixel_area::Float32,
-    nx::Int,
-    ny::Int,
-    tile_face_capacity::Int,
-    toricity::Bool,
+    params::RasterGPUProjectionParams,
 )
     fi = @index(Global, Linear)
     @inbounds begin
+        (; dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y,
+            pixel_area, nx, ny, tile_face_capacity, toricity) = params
         if dirz != 0.0f0
             vi = Int(face_i[fi])
             vj = Int(face_j[fi])
@@ -2782,7 +2769,7 @@ KernelAbstractions.@kernel function _rastergpu_bin_faces_to_covered_pixel_tiles_
                                 tile_unwrapped_i[candidate_idx] = Int32(i)
                                 tile_unwrapped_j[candidate_idx] = Int32(j)
                             else
-                                tile_overflow[tile_idx] = true
+                                _rastergpu_flag_overflow!(tile_overflow)
                             end
                         end
                     end
@@ -2811,23 +2798,12 @@ KernelAbstractions.@kernel function _rastergpu_project_tile_bins_kernel!(
     face_j,
     face_k,
     face2node_index,
-    dirx::Float32,
-    diry::Float32,
-    dirz::Float32,
-    origin_x::Float32,
-    origin_y::Float32,
-    pix_x::Float32,
-    pix_y::Float32,
-    nx::Int,
-    ny::Int,
-    n_tiles_x::Int,
-    tile_size::Int,
-    tile_face_capacity::Int,
-    toricity::Bool,
-    max_hits::Int,
+    params::RasterGPUProjectionParams,
 )
     work_idx = @index(Global, Linear)
     @inbounds begin
+        (; dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y,
+            nx, ny, n_tiles_x, tile_size, tile_face_capacity, toricity, max_hits) = params
         tile_area = tile_size * tile_size
         tile_idx = fld(work_idx - 1, tile_area) + 1
         local_idx = (work_idx - 1) - (tile_idx - 1) * tile_area
@@ -2915,7 +2891,7 @@ KernelAbstractions.@kernel function _rastergpu_project_tile_bins_kernel!(
                                 nodes[stack_idx] = UInt32(node_idx)
                                 heights[stack_idx] = zpix
                             else
-                                overflow[pixel_idx] = true
+                                _rastergpu_flag_overflow!(overflow)
                             end
                             @atomic :monotonic node_counts[node_idx] += Int32(1)
                         end
@@ -2943,24 +2919,12 @@ KernelAbstractions.@kernel function _rastergpu_project_tile_bins_top_hit_kernel!
     face_k,
     face2node_index,
     node_transparency,
-    dirx::Float32,
-    diry::Float32,
-    dirz::Float32,
-    origin_x::Float32,
-    origin_y::Float32,
-    pix_x::Float32,
-    pix_y::Float32,
-    pixel_area::Float32,
-    nx::Int,
-    ny::Int,
-    n_tiles_x::Int,
-    tile_size::Int,
-    tile_face_capacity::Int,
-    toricity::Bool,
-    area_ratio::Bool,
+    params::RasterGPUProjectionParams,
 )
     work_idx = @index(Global, Linear)
     @inbounds begin
+        (; dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y,
+            pixel_area, nx, ny, n_tiles_x, tile_size, tile_face_capacity, toricity, area_ratio) = params
         tile_area = tile_size * tile_size
         tile_idx = fld(work_idx - 1, tile_area) + 1
         local_idx = (work_idx - 1) - (tile_idx - 1) * tile_area
@@ -3173,7 +3137,7 @@ KernelAbstractions.@kernel function _rastergpu_project_direction_kernel!(
                                 nodes[stack_idx] = UInt32(node_idx)
                                 heights[stack_idx] = zpix
                             else
-                                overflow[pixel_idx] = true
+                                _rastergpu_flag_overflow!(overflow)
                             end
                             @atomic :monotonic node_counts[node_idx] += Int32(1)
                         end
@@ -3190,7 +3154,6 @@ KernelAbstractions.@kernel function _rastergpu_sort_and_reduce_kernel!(
     counts,
     nodes,
     heights,
-    overflow,
     sector_area,
     projected_mesh_area,
     projected_pixels_area,
@@ -3205,11 +3168,6 @@ KernelAbstractions.@kernel function _rastergpu_sort_and_reduce_kernel!(
     pixel_idx = @index(Global, Linear)
     @inbounds begin
         n_hits = Int(counts[pixel_idx])
-        if n_hits > max_hits
-            overflow[pixel_idx] = true
-            n_hits = max_hits
-            counts[pixel_idx] = Int32(max_hits)
-        end
         if n_hits > 0
             stack_base = (pixel_idx - 1) * max_hits
 
@@ -3299,30 +3257,15 @@ KernelAbstractions.@kernel function _rastergpu_project_tile_bins_fused_dense_ker
     virtual_node_mask,
     pavement_node_mask,
     node_transparency,
-    params::RasterGPUFusedProjectionParams,
+    params::RasterGPUProjectionParams,
 )
     work_idx = @index(Global, Linear)
     local_nodes = StaticArrays.MVector{RASTERGPU_FUSED_DENSE_MAX_HITS,UInt32}(undef)
     local_heights = StaticArrays.MVector{RASTERGPU_FUSED_DENSE_MAX_HITS,Float32}(undef)
     @inbounds begin
-        dirx = params.dirx
-        diry = params.diry
-        dirz = params.dirz
-        origin_x = params.origin_x
-        origin_y = params.origin_y
-        pix_x = params.pix_x
-        pix_y = params.pix_y
-        pixel_area = params.pixel_area
-        nx = params.nx
-        ny = params.ny
-        n_tiles_x = params.n_tiles_x
-        tile_size = params.tile_size
-        tile_face_capacity = params.tile_face_capacity
-        toricity = params.toricity
-        area_ratio = params.area_ratio
-        max_hits = params.max_hits
-        n_nodes = params.n_nodes
-        accumulate_dense_edges = params.accumulate_dense_edges
+        (; dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y, pixel_area,
+            nx, ny, n_tiles_x, tile_size, tile_face_capacity, toricity, area_ratio,
+            max_hits, n_nodes, accumulate_dense_edges) = params
         tile_area = tile_size * tile_size
         tile_idx = fld(work_idx - 1, tile_area) + 1
         local_idx = (work_idx - 1) - (tile_idx - 1) * tile_area
@@ -3425,7 +3368,7 @@ KernelAbstractions.@kernel function _rastergpu_project_tile_bins_fused_dense_ker
                             local_heights[insert_at] = zpix
                             local_nodes[insert_at] = UInt32(node_idx)
                         else
-                            overflow[pixel_idx] = true
+                            _rastergpu_flag_overflow!(overflow)
                         end
                     end
                 end
@@ -4767,8 +4710,8 @@ function _rastergpu_device_buffer_bytes_i128(::Type{T}, count::Integer) where {T
     return _rastergpu_device_allocation_len(Int128(count)) * Int128(sizeof(T))
 end
 
-_rastergpu_allocate(backend, ::Type{T}, n::Integer) where {T} =
-    KernelAbstractions.allocate(backend, T, _rastergpu_device_allocation_len(Int(n)); unified=false)
+_rastergpu_allocate(backend, ::Type{T}, n::Integer; unified=false) where {T} =
+    KernelAbstractions.allocate(backend, T, _rastergpu_device_allocation_len(Int(n)); unified)
 
 function _rastergpu_device_buffer_bytes(::Type{T}, count::Integer) where {T}
     return _rastergpu_device_buffer_bytes_i128(T, Int(count))
@@ -4928,15 +4871,15 @@ function _rastergpu_scene_data(
         context=base_context,
     )
     _rastergpu_checked_buffer_count(
-        "RasterGPU overflow_dev",
-        Bool,
-        n_pixels,
+        "RasterGPU overflow_dev/tile_overflow_dev",
+        Int32,
+        1,
         config;
         backend_limit=buffer_limit,
         context=base_context,
     )
     _rastergpu_checked_buffer_count(
-        "RasterGPU tile_counts_dev/tile_overflow_dev",
+        "RasterGPU tile_counts_dev",
         Int32,
         n_tiles,
         config;
@@ -4977,7 +4920,7 @@ function _rastergpu_scene_data(
         "pavement_node_mask_dev" => _rastergpu_device_buffer_bytes(Bool, n_nodes),
         "node_ids_dev" => _rastergpu_device_buffer_bytes(Int, n_nodes),
         "counts_dev" => _rastergpu_device_buffer_bytes(Int32, n_pixels),
-        "overflow_dev" => _rastergpu_device_buffer_bytes(Bool, n_pixels),
+        "overflow_dev" => _rastergpu_device_buffer_bytes(Int32, 1),
         "node_counts_dev" => _rastergpu_device_buffer_bytes(Int32, n_nodes),
         "projected_mesh_area_dev" => _rastergpu_device_buffer_bytes(Float32, n_nodes),
         "projected_pixels_area_dev" => _rastergpu_device_buffer_bytes(Float32, n_nodes),
@@ -4986,7 +4929,7 @@ function _rastergpu_scene_data(
         "tile_faces_dev" => _rastergpu_device_buffer_bytes(Int32, tile_candidate_len),
         "tile_unwrapped_i_dev" => _rastergpu_device_buffer_bytes(Int32, tile_candidate_len),
         "tile_unwrapped_j_dev" => _rastergpu_device_buffer_bytes(Int32, tile_candidate_len),
-        "tile_overflow_dev" => _rastergpu_device_buffer_bytes(Bool, n_tiles),
+        "tile_overflow_dev" => _rastergpu_device_buffer_bytes(Int32, 1),
     ]
     common_device_bytes = sum(last, common_device_buffers; init=Int128(0))
     sparse_total_bytes = common_device_bytes + full_stack_bytes + sparse_edge_bytes
@@ -5116,9 +5059,13 @@ function _rastergpu_scene_data(
     face_k = Int32[f[3] for f in geometry.faces]
     face2node_index = Int32.(geometry.face2node_index)
 
-    vertex_x_dev = _rastergpu_allocate(backend, Float32, n_vertices)
-    vertex_y_dev = _rastergpu_allocate(backend, Float32, n_vertices)
-    vertex_z_dev = _rastergpu_allocate(backend, Float32, n_vertices)
+    # Prefer shared memory for the small buffers exchanged with the host
+    # every sector. Static geometry, pixel stacks and tile bins stay private.
+    shared = KernelAbstractions.supports_unified(backend)
+    moving_vertices = shared && geometry.projection_workspace !== nothing
+    vertex_x_dev = _rastergpu_allocate(backend, Float32, n_vertices; unified=moving_vertices)
+    vertex_y_dev = _rastergpu_allocate(backend, Float32, n_vertices; unified=moving_vertices)
+    vertex_z_dev = _rastergpu_allocate(backend, Float32, n_vertices; unified=moving_vertices)
     face_i_dev = _rastergpu_allocate(backend, Int32, n_faces)
     face_j_dev = _rastergpu_allocate(backend, Int32, n_faces)
     face_k_dev = _rastergpu_allocate(backend, Int32, n_faces)
@@ -5149,16 +5096,16 @@ function _rastergpu_scene_data(
     counts_dev = _rastergpu_allocate(backend, Int32, n_pixels)
     nodes_dev = _rastergpu_allocate(backend, UInt32, stack_alloc_len)
     heights_dev = _rastergpu_allocate(backend, Float32, stack_alloc_len)
-    overflow_dev = _rastergpu_allocate(backend, Bool, n_pixels)
-    node_counts_dev = _rastergpu_allocate(backend, Int32, n_nodes)
+    overflow_dev = _rastergpu_allocate(backend, Int32, 1; unified=shared)
+    node_counts_dev = _rastergpu_allocate(backend, Int32, n_nodes; unified=shared)
     projected_mesh_area_dev = _rastergpu_allocate(backend, Float32, n_nodes)
     projected_pixels_area_dev = _rastergpu_allocate(backend, Float32, n_nodes)
-    sector_area_dev = _rastergpu_allocate(backend, Float32, n_nodes)
+    sector_area_dev = _rastergpu_allocate(backend, Float32, n_nodes; unified=shared)
     tile_counts_dev = _rastergpu_allocate(backend, Int32, n_tiles)
     tile_faces_dev = _rastergpu_allocate(backend, Int32, tile_candidate_len)
     tile_unwrapped_i_dev = _rastergpu_allocate(backend, Int32, tile_candidate_len)
     tile_unwrapped_j_dev = _rastergpu_allocate(backend, Int32, tile_candidate_len)
-    tile_overflow_dev = _rastergpu_allocate(backend, Bool, n_tiles)
+    tile_overflow_dev = _rastergpu_allocate(backend, Int32, 1; unified=shared)
 
     dense_edge_counts_dev =
         dense_enabled ? _rastergpu_allocate(backend, Int32, Int(dense_pairs)) : nothing
@@ -5199,17 +5146,15 @@ function _rastergpu_scene_data(
         zeros(Int32, n_pixels),
         zeros(UInt32, stack_len),
         zeros(Float32, stack_len),
-        fill(false, n_pixels),
+        zeros(Int32, 1),
         zeros(Int32, n_nodes),
-        zeros(Float32, n_nodes),
-        zeros(Float32, n_nodes),
         zeros(Float32, n_nodes),
         dense_edge_counts_host,
         UInt64[],
         Int32[],
         UInt64[],
         zeros(Int32, n_tiles),
-        fill(false, n_tiles),
+        zeros(Int32, 1),
         config.workgroupsize,
         max_hits,
         tile_size,
@@ -5245,7 +5190,6 @@ function _rastergpu_clear_direction!(data::RasterGPUSceneData)
         n_nodes;
         ndrange=ndrange,
     )
-    KernelAbstractions.synchronize(data.backend)
     return data
 end
 
@@ -5315,15 +5259,15 @@ function _rastergpu_clear_tile_bins!(data::RasterGPUSceneData)
         n_tiles;
         ndrange=n_tiles,
     )
-    KernelAbstractions.synchronize(data.backend)
     return data
 end
 
 function _rastergpu_throw_on_overflow!(data::RasterGPUSceneData)
     copyto!(data.overflow_host, data.overflow_dev)
-    pixel = findfirst(data.overflow_host)
-    pixel === nothing && return nothing
+    iszero(only(data.overflow_host)) && return nothing
+    resize!(data.counts_host, length(data.counts_dev))
     copyto!(data.counts_host, data.counts_dev)
+    pixel = findfirst(>(data.max_hits_per_pixel), data.counts_host)
     observed_count = Int(data.counts_host[pixel])
     max_count, max_pixel = findmax(data.counts_host)
     error(
@@ -5335,9 +5279,9 @@ end
 
 function _rastergpu_throw_on_tile_overflow!(data::RasterGPUSceneData)
     copyto!(data.tile_overflow_host, data.tile_overflow_dev)
-    tile = findfirst(data.tile_overflow_host)
-    tile === nothing && return nothing
+    iszero(only(data.tile_overflow_host)) && return nothing
     copyto!(data.tile_counts_host, data.tile_counts_dev)
+    tile = findfirst(>(data.tile_face_capacity), data.tile_counts_host)
     observed_count = Int(data.tile_counts_host[tile])
     max_count, max_tile = findmax(data.tile_counts_host)
     capacity_field = data.prepared.upper_hit ? "top_hit_tile_face_capacity" : "tile_face_capacity"
@@ -5362,6 +5306,8 @@ function _rastergpu_project_direction!(
     n_faces = length(geometry.faces)
     n_pixels = plotbox.nx * plotbox.ny
     n_nodes = length(geometry.node_ids)
+    # KA queues kernels in order on this task. Wait at host reads, not
+    # between clearing scratch space and the kernel that consumes it.
     _rastergpu_clear_direction!(data)
 
     if n_faces > 0 && n_pixels > 0 && n_nodes > 0
@@ -5375,72 +5321,35 @@ function _rastergpu_project_direction!(
              (plotbox.nx % data.tile_size == 0 && plotbox.ny % data.tile_size == 0))
         use_fused_dense_kernel = _rastergpu_use_fused_dense_edges(data)
 
-        if data.tile_size == 1
-            bin_kernel = _rastergpu_bin_faces_to_covered_pixel_tiles_kernel!(data.backend, data.workgroupsize)
-            bin_kernel(
-                data.tile_counts_dev,
-                data.tile_faces_dev,
-                data.tile_unwrapped_i_dev,
-                data.tile_unwrapped_j_dev,
-                data.tile_overflow_dev,
-                data.projected_mesh_area_dev,
-                data.projected_pixels_area_dev,
-                data.vertex_x_dev,
-                data.vertex_y_dev,
-                data.vertex_z_dev,
-                data.face_i_dev,
-                data.face_j_dev,
-                data.face_k_dev,
-                data.face2node_index_dev,
-                Float32(direction[1]),
-                Float32(direction[2]),
-                Float32(direction[3]),
-                Float32(plotbox.origin_x),
-                Float32(plotbox.origin_y),
-                Float32(plotbox.pix_x),
-                Float32(plotbox.pix_y),
-                Float32(plotbox.pixel_area),
-                plotbox.nx,
-                plotbox.ny,
-                data.tile_face_capacity,
-                options.toricity;
-                ndrange=n_faces,
-            )
-        else
-            bin_kernel = _rastergpu_bin_faces_to_tiles_kernel!(data.backend, data.workgroupsize)
-            bin_kernel(
-                data.tile_counts_dev,
-                data.tile_faces_dev,
-                data.tile_unwrapped_i_dev,
-                data.tile_unwrapped_j_dev,
-                data.tile_overflow_dev,
-                data.projected_mesh_area_dev,
-                data.projected_pixels_area_dev,
-                data.vertex_x_dev,
-                data.vertex_y_dev,
-                data.vertex_z_dev,
-                data.face_i_dev,
-                data.face_j_dev,
-                data.face_k_dev,
-                data.face2node_index_dev,
-                Float32(direction[1]),
-                Float32(direction[2]),
-                Float32(direction[3]),
-                Float32(plotbox.origin_x),
-                Float32(plotbox.origin_y),
-                Float32(plotbox.pix_x),
-                Float32(plotbox.pix_y),
-                Float32(plotbox.pixel_area),
-                plotbox.nx,
-                plotbox.ny,
-                n_tiles_x,
-                n_tiles_y,
-                data.tile_size,
-                data.tile_face_capacity,
-                options.toricity;
-                ndrange=n_faces,
-            )
-        end
+        params = RasterGPUProjectionParams(
+            Float32(direction[1]), Float32(direction[2]), Float32(direction[3]),
+            Float32(plotbox.origin_x), Float32(plotbox.origin_y),
+            Float32(plotbox.pix_x), Float32(plotbox.pix_y), Float32(plotbox.pixel_area),
+            plotbox.nx, plotbox.ny, n_tiles_x, n_tiles_y, data.tile_size,
+            data.tile_face_capacity, options.toricity, options.area_ratio,
+            data.max_hits_per_pixel, n_nodes, accumulate_dense_edges,
+        )
+        bin_kernel = data.tile_size == 1 ?
+            _rastergpu_bin_faces_to_covered_pixel_tiles_kernel!(data.backend, data.workgroupsize) :
+            _rastergpu_bin_faces_to_tiles_kernel!(data.backend, data.workgroupsize)
+        bin_kernel(
+            data.tile_counts_dev,
+            data.tile_faces_dev,
+            data.tile_unwrapped_i_dev,
+            data.tile_unwrapped_j_dev,
+            data.tile_overflow_dev,
+            data.projected_mesh_area_dev,
+            data.projected_pixels_area_dev,
+            data.vertex_x_dev,
+            data.vertex_y_dev,
+            data.vertex_z_dev,
+            data.face_i_dev,
+            data.face_j_dev,
+            data.face_k_dev,
+            data.face2node_index_dev,
+            params;
+            ndrange=n_faces,
+        )
         KernelAbstractions.synchronize(data.backend)
         _rastergpu_throw_on_tile_overflow!(data)
 
@@ -5450,30 +5359,9 @@ function _rastergpu_project_direction!(
                 if dense_pairs > 0
                     clear_dense_kernel = _rastergpu_clear_dense_counts_kernel!(data.backend, data.workgroupsize)
                     clear_dense_kernel(data.dense_edge_counts_dev; ndrange=dense_pairs)
-                    KernelAbstractions.synchronize(data.backend)
                 end
             end
             project_kernel = _rastergpu_project_tile_bins_fused_dense_kernel!(data.backend, data.workgroupsize)
-            params = RasterGPUFusedProjectionParams(
-                Float32(direction[1]),
-                Float32(direction[2]),
-                Float32(direction[3]),
-                Float32(plotbox.origin_x),
-                Float32(plotbox.origin_y),
-                Float32(plotbox.pix_x),
-                Float32(plotbox.pix_y),
-                Float32(plotbox.pixel_area),
-                plotbox.nx,
-                plotbox.ny,
-                n_tiles_x,
-                data.tile_size,
-                data.tile_face_capacity,
-                options.toricity,
-                options.area_ratio,
-                data.max_hits_per_pixel,
-                n_nodes,
-                accumulate_dense_edges,
-            )
             project_kernel(
                 data.counts_dev,
                 data.overflow_dev,
@@ -5520,21 +5408,7 @@ function _rastergpu_project_direction!(
                 data.face_k_dev,
                 data.face2node_index_dev,
                 data.node_transparency_dev,
-                Float32(direction[1]),
-                Float32(direction[2]),
-                Float32(direction[3]),
-                Float32(plotbox.origin_x),
-                Float32(plotbox.origin_y),
-                Float32(plotbox.pix_x),
-                Float32(plotbox.pix_y),
-                Float32(plotbox.pixel_area),
-                plotbox.nx,
-                plotbox.ny,
-                n_tiles_x,
-                data.tile_size,
-                data.tile_face_capacity,
-                options.toricity,
-                options.area_ratio;
+                params;
                 ndrange=n_tiles * data.tile_size * data.tile_size,
             )
             KernelAbstractions.synchronize(data.backend)
@@ -5557,23 +5431,11 @@ function _rastergpu_project_direction!(
                 data.face_j_dev,
                 data.face_k_dev,
                 data.face2node_index_dev,
-                Float32(direction[1]),
-                Float32(direction[2]),
-                Float32(direction[3]),
-                Float32(plotbox.origin_x),
-                Float32(plotbox.origin_y),
-                Float32(plotbox.pix_x),
-                Float32(plotbox.pix_y),
-                plotbox.nx,
-                plotbox.ny,
-                n_tiles_x,
-                data.tile_size,
-                data.tile_face_capacity,
-                options.toricity,
-                data.max_hits_per_pixel;
+                params;
                 ndrange=n_tiles * data.tile_size * data.tile_size,
             )
             KernelAbstractions.synchronize(data.backend)
+            # Sorting only reads hit counts and requires a complete stack.
             _rastergpu_throw_on_overflow!(data)
 
             reduce_kernel = _rastergpu_sort_and_reduce_kernel!(data.backend, data.workgroupsize)
@@ -5581,7 +5443,6 @@ function _rastergpu_project_direction!(
                 data.counts_dev,
                 data.nodes_dev,
                 data.heights_dev,
-                data.overflow_dev,
                 data.sector_area_dev,
                 data.projected_mesh_area_dev,
                 data.projected_pixels_area_dev,
@@ -5595,39 +5456,31 @@ function _rastergpu_project_direction!(
                 ndrange=n_pixels,
             )
             KernelAbstractions.synchronize(data.backend)
-            _rastergpu_throw_on_overflow!(data)
         end
+    else
+        KernelAbstractions.synchronize(data.backend)
     end
 
     return data
 end
 
-function _rastergpu_copy_direction_response_host!(data::RasterGPUSceneData)
-    copyto!(data.node_counts_host, data.node_counts_dev)
-    copyto!(data.sector_area_host, data.sector_area_dev)
-    copyto!(data.projected_mesh_area_host, data.projected_mesh_area_dev)
-    copyto!(data.projected_pixels_area_host, data.projected_pixels_area_dev)
-    return (
-        node_counts=data.node_counts_host,
-        sector_area=data.sector_area_host,
-        projected_mesh_area=data.projected_mesh_area_host,
-        projected_pixels_area=data.projected_pixels_area_host,
-        area_scale=data.projection_area_scale,
-    )
-end
+# Projection already reduced the pixels to one value per node. Only these
+# totals are needed for the Float64 budget. KA.CPU can read them in place.
+@inline _rastergpu_host_values!(host, device) = copyto!(host, device)
+@inline _rastergpu_host_values!(host, device::Vector) = device
 
 function _rastergpu_copy_direction_stacks_host!(data::RasterGPUSceneData)
-    n_pixels = length(data.counts_dev)
+    n_pixels = data.active_plotbox.nx * data.active_plotbox.ny
     stack_len = n_pixels * data.max_hits_per_pixel
-    length(data.nodes_dev) == stack_len || error(
+    length(data.nodes_dev) >= stack_len || error(
         "RasterGPU emitter transfer requires full per-pixel hit stacks.",
     )
     length(data.nodes_host) == stack_len || resize!(data.nodes_host, stack_len)
     length(data.heights_host) == stack_len || resize!(data.heights_host, stack_len)
     length(data.counts_host) == n_pixels || resize!(data.counts_host, n_pixels)
-    copyto!(data.counts_host, data.counts_dev)
-    copyto!(data.nodes_host, data.nodes_dev)
-    copyto!(data.heights_host, data.heights_dev)
+    copyto!(data.counts_host, 1, data.counts_dev, 1, n_pixels)
+    copyto!(data.nodes_host, 1, data.nodes_dev, 1, stack_len)
+    copyto!(data.heights_host, 1, data.heights_dev, 1, stack_len)
     return (
         counts=data.counts_host,
         nodes=data.nodes_host,
@@ -5703,9 +5556,22 @@ function _accumulate_emitter_transfer_counts_rastergpu!(
     return nothing
 end
 
-function _rastergpu_direction_response!(data::RasterGPUSceneData, direction, options::LightOptions)
-    _rastergpu_project_direction!(data, direction, options)
-    return _rastergpu_copy_direction_response_host!(data)
+# Both rasters integrate the same per-node projected areas. In the finite
+# GPU projection the canvas has its own area scale. Apply it exactly once,
+# before weighting by PAR, and keep the original world-space sky direction.
+@inline function _accumulate_sky_sector!(
+    projected, par, nir, directional, sector, par_flux, nir_flux, area, scale=1.0,
+)
+    iszero(par_flux) && iszero(nir_flux) && return nothing
+    _accumulate_direction!(directional, sector, par_flux, area, scale)
+    @inbounds for idx in eachindex(projected)
+        pa = Float64(area[idx]) * scale
+        pa <= 0.0 && continue
+        projected[idx] += pa
+        iszero(par_flux) || (par[idx] += par_flux * pa)
+        iszero(nir_flux) || (nir[idx] += nir_flux * pa)
+    end
+    return nothing
 end
 
 function _compute_first_order_rastergpu(
@@ -5713,13 +5579,15 @@ function _compute_first_order_rastergpu(
     turtle::TurtleGrid,
     fluxes::DirectionalFluxes,
     options::LightOptions;
+    directional=nothing,
+    scattering_counts=nothing,
     emitter_band_par::Union{Nothing,AbstractString}="PAR",
     emitter_band_nir::Union{Nothing,AbstractString}="NIR",
 )
     prepared = data.prepared
     if any(_is_opaque_interception, prepared.node_interception_by_index)
         return _compute_first_order(prepared, turtle, fluxes, options;
-            emitter_band_par, emitter_band_nir)
+            directional, emitter_band_par, emitter_band_nir)
     end
     geometry = prepared.geometry
     has_emitters = !isempty(prepared.emitter_nodes)
@@ -5736,7 +5604,16 @@ function _compute_first_order_rastergpu(
     escaped_fraction_per_node = Dict{Int,Float64}()
 
     for (k, sector) in enumerate(turtle.sectors)
-        response = _rastergpu_direction_response!(data, sector.direction, options)
+        weight = scattering_counts === nothing ? 0.0 : _scattering_direction_weight(sector)
+        _rastergpu_project_direction!(data, sector.direction, options;
+            accumulate_dense_edges=weight > 0.0)
+        counts = _rastergpu_host_values!(data.node_counts_host, data.node_counts_dev)
+        @inbounds for idx in eachindex(hits_per_node)
+            hits_per_node[idx] += counts[idx]
+        end
+        if weight > 0.0
+            _accumulate_rastergpu_scattering!(scattering_counts, data, counts, weight)
+        end
         if has_emitters && sector_fraction[k] > 0.0
             stacks = _rastergpu_copy_direction_stacks_host!(data)
             edge_counts = Dict{UInt64,Int}()
@@ -5764,15 +5641,10 @@ function _compute_first_order_rastergpu(
         end
         par_flux = fluxes.par[k]
         nir_flux = options.nir_interception ? fluxes.nir[k] : 0.0
-        has_flux = par_flux != 0.0 || nir_flux != 0.0
-        @inbounds for idx in eachindex(geometry.node_ids)
-            hits_per_node[idx] += Int(response.node_counts[idx])
-            has_flux || continue
-            pa = Float64(response.sector_area[idx]) * response.area_scale
-            pa <= 0.0 && continue
-            projected_area_per_node[idx] += pa
-            par_flux != 0.0 && (incident_power_par[idx] += par_flux * pa)
-            nir_flux != 0.0 && (incident_power_nir[idx] += nir_flux * pa)
+        if !iszero(par_flux) || !iszero(nir_flux)
+            area = _rastergpu_host_values!(data.sector_area_host, data.sector_area_dev)
+            _accumulate_sky_sector!(projected_area_per_node, incident_power_par, incident_power_nir,
+                directional, sector, par_flux, nir_flux, area, data.projection_area_scale)
         end
     end
 
@@ -5986,19 +5858,9 @@ function _compute_first_order(
         _accumulate_projection_hits!(hits_per_node, projection, geometry)
 
         par_flux = fluxes.par[k]
-        _accumulate_direction!(directional, sector, par_flux, visible_area)
         nir_flux = options.nir_interception ? fluxes.nir[k] : 0.0
-        if par_flux == 0.0 && nir_flux == 0.0
-            continue
-        end
-
-        @inbounds for idx in eachindex(visible_area)
-            pa = visible_area[idx]
-            pa <= 0.0 && continue
-            projected_area_per_node[idx] += pa
-            incident_power_par[idx] += par_flux * pa
-            incident_power_nir[idx] += nir_flux * pa
-        end
+        _accumulate_sky_sector!(projected_area_per_node, incident_power_par, incident_power_nir,
+            directional, sector, par_flux, nir_flux, visible_area)
     end
 
     if !isempty(prepared.emitter_nodes)

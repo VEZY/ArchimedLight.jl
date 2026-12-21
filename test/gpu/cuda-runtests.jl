@@ -4,12 +4,15 @@ using CUDA
 using KernelAbstractions
 using Test
 
+include("light-vector.jl")
+
 CUDA.functional(true) || error("CUDA validation requires a functional NVIDIA GPU.")
 CUDA.allowscalar(false)
 device = KernelAbstractions.get_backend(CUDA.zeros(Float32, 1))
 
 @testset "Complete CUDA light steps" begin
     @test !(device isa KernelAbstractions.CPU)
+    test_raster_light_vectors(device)
     for toricity in (false, true)
         @testset "toricity=$toricity" begin
             fixture = toricity ? "simpleplant_16_toric" : "simpleplant_16_notoric"

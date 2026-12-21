@@ -1532,7 +1532,7 @@ KernelAbstractions.@kernel function _rastergpu_scattering_dense_counts_kernel!(
 end
 
 function _rastergpu_scattering_edge_keys_from_device_stacks(data::RasterGPUSceneData)
-    n_pixels = length(data.overflow_host)
+    n_pixels = data.active_plotbox.nx * data.active_plotbox.ny
     max_hits = data.max_hits_per_pixel
     max_edges = 2 * (max_hits - 1)
     (n_pixels == 0 || max_edges <= 0) && return (keys=UInt64[], counts=Int32[], max_edges=max_edges)
@@ -1561,10 +1561,12 @@ function _rastergpu_scattering_edge_keys_from_device_stacks(data::RasterGPUScene
     KernelAbstractions.synchronize(data.backend)
 
     edge_key_len = n_pixels * max_edges
-    length(data.edge_keys_host) < edge_key_len && resize!(data.edge_keys_host, edge_key_len)
-    length(data.edge_key_counts_host) < n_pixels && resize!(data.edge_key_counts_host, n_pixels)
-    copyto!(data.edge_keys_host, edge_keys_dev)
-    copyto!(data.edge_key_counts_host, edge_key_counts_dev)
+    # A finite canvas can shrink after a low sun. Only the active prefix
+    # belongs to this projection, even when device capacity is larger.
+    resize!(data.edge_keys_host, edge_key_len)
+    resize!(data.edge_key_counts_host, n_pixels)
+    copyto!(data.edge_keys_host, 1, edge_keys_dev, 1, edge_key_len)
+    copyto!(data.edge_key_counts_host, 1, edge_key_counts_dev, 1, n_pixels)
 
     return (
         keys=data.edge_keys_host,
@@ -1645,30 +1647,41 @@ function _rastergpu_accumulate_device_scattering_edges!(
     )
 end
 
+# The standalone scattering API projects its own sky. A complete light
+# step feeds the same accumulator while the first-order stacks are live.
+struct _RasterGPUScatteringCounts
+    edges::Dict{UInt64,Float64}
+    scratch::Dict{UInt64,Int}
+    weighted_hits::Vector{Float64}
+end
+
+_RasterGPUScatteringCounts(data::RasterGPUSceneData) = _RasterGPUScatteringCounts(
+    Dict{UInt64,Float64}(), Dict{UInt64,Int}(), zeros(length(data.prepared.geometry.node_ids)),
+)
+
+function _accumulate_rastergpu_scattering!(out::_RasterGPUScatteringCounts, data, hits, weight)
+    @inbounds for idx in eachindex(out.weighted_hits)
+        out.weighted_hits[idx] += weight * hits[idx]
+    end
+    _rastergpu_accumulate_device_scattering_edges!(empty!(out.scratch), data)
+    _merge_weighted_edges!(out.edges, out.scratch, weight)
+    return nothing
+end
+
 function _pair_counts_from_rastergpu_projections(
     data::RasterGPUSceneData,
     turtle::TurtleGrid,
     options::LightOptions,
 )
-    geometry = data.prepared.geometry
-    edge_counts = Dict{UInt64,Float64}()
-    directional_edges = Dict{UInt64,Int}()
-    weighted_hits_by_node = zeros(Float64, length(geometry.node_ids))
-
+    out = _RasterGPUScatteringCounts(data)
     for sector in turtle.sectors
         weight = _scattering_direction_weight(sector)
         weight > 0.0 || continue
         _rastergpu_project_direction!(data, sector.direction, options; accumulate_dense_edges=true)
-        copyto!(data.node_counts_host, data.node_counts_dev)
-        @inbounds for idx in eachindex(weighted_hits_by_node)
-            weighted_hits_by_node[idx] += weight * data.node_counts_host[idx]
-        end
-        empty!(directional_edges)
-        _rastergpu_accumulate_device_scattering_edges!(directional_edges, data)
-        _merge_weighted_edges!(edge_counts, directional_edges, weight)
+        hits = _rastergpu_host_values!(data.node_counts_host, data.node_counts_dev)
+        _accumulate_rastergpu_scattering!(out, data, hits, weight)
     end
-
-    return _edge_counts_from_packed(edge_counts), weighted_hits_by_node
+    return _edge_counts_from_packed(out.edges), out.weighted_hits
 end
 
 """

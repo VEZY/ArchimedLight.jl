@@ -926,17 +926,9 @@ function _stream_first_order_with_scattering_topology(
         _accumulate_projection_hits!(hits_per_node, projection, geometry)
 
         par_flux = fluxes.par[k]
-        _accumulate_direction!(directional, sector, par_flux, visible_area)
         nir_flux = options.nir_interception ? fluxes.nir[k] : 0.0
-        if par_flux != 0.0 || nir_flux != 0.0
-            @inbounds for idx in eachindex(visible_area)
-                pa = visible_area[idx]
-                pa <= 0.0 && continue
-                projected_area_per_node[idx] += pa
-                par_flux != 0.0 && (incident_power_par[idx] += par_flux * pa)
-                nir_flux != 0.0 && (incident_power_nir[idx] += nir_flux * pa)
-            end
-        end
+        _accumulate_sky_sector!(projected_area_per_node, incident_power_par, incident_power_nir,
+            directional, sector, par_flux, nir_flux, visible_area)
 
         if emitter_received_fraction !== nothing && emitter_sector_fraction[k] > 0.0
             emitter_edge_counts = Dict{UInt64,Int}()
@@ -3563,7 +3555,18 @@ end
         rastergpu_data = cache.rastergpu_data === nothing ?
                          _rastergpu_scene_data(prepared, ib.config) :
                          cache.rastergpu_data
-        first = compute_first_order(rastergpu_data, turtle, fluxes, options)
+        # Keep an explicitly requested CPU scattering backend independent.
+        share_projection = options.scattering &&
+            (cache.scattering_backend === nothing || cache.scattering_backend isa RasterGPUScatteringBackend)
+        counts = share_projection ? _RasterGPUScatteringCounts(rastergpu_data) : nothing
+        first = _compute_first_order_rastergpu(rastergpu_data, turtle, fluxes, options;
+            directional, scattering_counts=counts)
+        if counts !== nothing
+            scattering_topology = _build_scattering_topology_cache(
+                scene, models, prepared, _edge_counts_from_packed(counts.edges),
+                counts.weighted_hits, Dict{Int,Float64}(),
+            )
+        end
     elseif ib isa RasterCPUBackend
         # The simulation already prepared the CPU scene. Reuse it for both
         # variants so requesting directions changes only the accumulation.
@@ -3940,7 +3943,7 @@ Keywords:
 - `check_boundaries`: check physical ranges for used meteo values. Derivability
   and conflicting-input checks are always performed.
 - `light_vector_nodes` selects receivers for the PAR-weighted mean direction
-  towards the visible sky and sun on the raster CPU backend. Use a tuple of
+  towards the visible sky and sun on either raster backend. Use a tuple of
   organ types such as `(:Bud,)`, a collection of geometry node IDs or `:all`.
   By default the solver skips this calculation. All organs still contribute
   to the light balance. See [`LightStepResult`](@ref) for the returned maps.

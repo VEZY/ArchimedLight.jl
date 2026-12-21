@@ -183,7 +183,7 @@ owner, pass `level=:source_owner` when each owner has a single component type.
 The tables retain components with positive radiative area. The scene CSV
 also preserves zero-area geometry, including 17 metamers in this example.
 
-The raster CPU backend records directions only when requested during
+Both CPU and GPU raster backends record directions only when requested during
 `run_light`. Here `light_vector_nodes=(:Metamer,)` selects the receivers.
 Each `light_vector` points toward the visible sun and sky in scene coordinates.
 It averages unit directions weighted by direct and diffuse sky PAR power,

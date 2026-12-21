@@ -2,6 +2,8 @@
 module LightVectorBench
 
 using ArchimedLight
+import KernelAbstractions
+import LinearAlgebra: norm
 import GeometryBasics as GB
 import PlantGeom as PG
 
@@ -74,6 +76,52 @@ function run_cases(; samples=31, selected=hasfield(ArchimedLight.LightStepResult
         if cached
             outputs = (Leaf=(:aPPFD,), Bud=(:Ri_PAR_0_f, :light_vector))
             measure((tables=() -> component_values(buds; outputs),), samples, batch)
+        end
+    end
+end
+
+"""Compare complete, synchronized warm steps on the same uncached scene."""
+function run_raster_cases(device; samples=31, selected=true)
+    backend = RasterGPUBackend(; backend=device, max_hits_per_pixel=16, tile_face_capacity=32)
+    for (toricity, scattering) in ((false, false), (true, false), (false, true))
+        template, sky = fixture(false)
+        options = LightOptions(template.options; toricity, scattering, scattering_max_iter=3)
+        cpu = LightSimulation(template.scene, template.models; options)
+        gpu = LightSimulation(template.scene, template.models; options, interception_backend=backend)
+        function solve(sim, nodes=nothing)
+            step = run_light(sim, sky; step_duration_seconds=600., light_vector_nodes=nodes)
+            sim === gpu && KernelAbstractions.synchronize(device)
+            return step
+        end
+        a, b = solve(cpu), solve(gpu)
+        @assert gpu.cache.resolved_interception_backend isa RasterGPUBackend
+        @assert gpu.cache.rastergpu_data.backend === device
+        @assert a.first_order.hits_per_node == b.first_order.hits_per_node
+        par(x) = x.first_order.incident_power.par
+        delta(x, y) = maximum(norm(x[i] - y[i]) for i in keys(x))
+        for band in (:par, :nir), order in (:initial, :total)
+            x, y = (getproperty(getproperty(s.budget.absorbed_flux, order), band) for s in (a, b))
+            @assert keys(x) == keys(y)
+            @assert all(isapprox(x[i], y[i]; atol=1e-3, rtol=1e-4) for i in keys(x))
+        end
+        println((; toricity, scattering, device, max_par_W=delta(par(a), par(b))))
+        if selected
+            c, d = solve(cpu, :all), solve(gpu, :all)
+            @assert length(c.light_vector) == length(d.light_vector) == 416
+            @assert length(solve(gpu, (:Bud,)).light_vector) == 16
+            vector_error = delta(c.light_vector, d.light_vector)
+            power_error = delta(c.directional_par_power, d.directional_par_power)
+            @assert vector_error <= 1e-5 && power_error <= 1e-5
+            @assert delta(par(a), par(c)) == 0 && delta(par(b), par(d)) <= 1e-5
+            println((; vector_error, power_error))
+        end
+        for sim in (cpu, gpu)
+            println(typeof(sim.cache.resolved_interception_backend))
+            cases = (default=() -> solve(sim),)
+            if selected
+                cases = merge(cases, (buds=() -> solve(sim, (:Bud,)), all_nodes=() -> solve(sim, :all)))
+            end
+            measure(cases, samples, 1)
         end
     end
 end

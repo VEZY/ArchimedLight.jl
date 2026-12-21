@@ -10,6 +10,8 @@ using StaticArrays
 import Metal
 using Test
 
+include("light-vector.jl")
+
 const METAL_FLAG = lowercase(get(ENV, "ARCHIMEDLIGHT_TEST_METAL", ""))
 const METAL_REQUESTED = METAL_FLAG in ("1", "true", "yes", "on", "required", "force", "error")
 const METAL_REQUIRED = METAL_FLAG in ("required", "force", "error")
@@ -133,6 +135,7 @@ end
             atomic_support = KernelAbstractions.supports_atomics(backend)
             if atomic_support
                 @test atomic_support
+                test_raster_light_vectors(backend)
                 config_path = joinpath(
                     @__DIR__,
                     "..",
@@ -230,8 +233,14 @@ end
                     )
                     for input in (row, sky)
                         duration = input isa ArchimedLight.SkyState ? (; step_duration_seconds=1800.0) : (;)
-                        cpu_step = ArchimedLight.run_light(cpu_sim, input; duration...)
-                        gpu_step = ArchimedLight.run_light(gpu_sim, input; duration...)
+                        cpu_step = ArchimedLight.run_light(cpu_sim, input; duration..., light_vector_nodes=:all)
+                        gpu_step = ArchimedLight.run_light(gpu_sim, input; duration..., light_vector_nodes=:all)
+                        @test gpu_sim.cache.rastergpu_data.backend === backend
+                        @test keys(cpu_step.light_vector) == keys(gpu_step.light_vector)
+                        for id in keys(cpu_step.light_vector)
+                            @test gpu_step.light_vector[id] ≈ cpu_step.light_vector[id] atol=1e-5
+                            @test gpu_step.directional_par_power[id] ≈ cpu_step.directional_par_power[id] atol=1e-4 rtol=1e-5
+                        end
                         for quantity in (:incident_flux, :incident_energy, :absorbed_flux, :absorbed_energy),
                             order in (:initial, :total), band in (:par, :nir)
                             cpu_values = getproperty(getproperty(getproperty(cpu_step.budget, quantity), order), band)
@@ -316,6 +325,14 @@ end
                     emitter_prepared,
                     emitter_backend.config,
                 )
+                lamp_sim = LightSimulation(emitter_scene, emitter_models;
+                    options=emitter_options, interception_backend=emitter_backend)
+                night = run_light(lamp_sim, emitter_sky; step_duration_seconds=60., light_vector_nodes=:all)
+                @test lamp_sim.cache.rastergpu_data.backend === backend
+                @test sum(values(night.first_order.incident_power.par)) > 0
+                @test all(iszero, values(night.light_vector))
+                @test all(iszero, values(night.directional_par_power))
+
                 emitter_pixels = length(emitter_data.counts_dev)
                 @test length(emitter_data.nodes_dev) ==
                       emitter_pixels * emitter_backend.config.max_hits_per_pixel
