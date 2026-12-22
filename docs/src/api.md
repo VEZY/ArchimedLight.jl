@@ -81,9 +81,14 @@ update_scene!(sim, new_scene)
 
 ## Choosing a diffuse sky model
 
-To compare diffuse sky distributions on the same scene, install SkyDomes 1.1
-or later in your project and load it alongside ArchimedLight. This example
-uses the bundled coffee scene and a 1 cm pixel size.
+In a project with ArchimedLight 0.4 or later, press `]` at the Julia prompt and run
+`add SkyDomes` to install SkyDomes 1.1 or later. Loading both packages
+activates the extension. Omit `sky_model` to use the built-in ARCHIMED
+model without installing SkyDomes.
+
+Start with an overcast sky (`StandardSky`) on the bundled coffee scene.
+Use 1 cm pixels for the first weather step. Set `all_in_turtle=false` to
+keep the direct beam separate from the 46 diffuse sky sectors.
 
 !!! warning "Supply horizontal irradiance in W m⁻²"
     ArchimedLight reads PAR and NIR irradiances in **W m⁻²** from weather
@@ -97,14 +102,34 @@ import SkyDomes
 
 config = joinpath(pkgdir(ArchimedLight), "example_2", "config.yml")
 sim, meteo = read_simulation(config; sky_model=SkyDomes.StandardSky())
-update_options!(sim, LightOptions(sim.options; pixel_size=0.01))
+update_options!(sim, LightOptions(sim.options; pixel_size=0.01, all_in_turtle=false))
 step = run_light(sim, first(meteo))
 sum(step.fluxes.par)  # horizontal PAR in W m⁻²
 ```
 
-For an in-memory scene, pass `sky_model` to
-`LightSimulation(scene, models; sky_model=SkyDomes.UniformSky())`.
-Omit it to use the built-in ARCHIMED model without installing SkyDomes.
+Now reuse the same scene, optical models and options with a uniform sky.
+Compare the total horizontal PAR with the contribution from the sky sector
+nearest the zenith, where the vertical component of the direction is largest.
+
+```julia
+uniform_sim = LightSimulation(sim.scene, sim.models;
+    options=sim.options, sky_model=SkyDomes.UniformSky())
+uniform = run_light(uniform_sim, first(meteo))
+
+sectors = step.turtle.sectors
+sky = findall(s -> s.source == :sky, sectors)
+zenith = argmax(i -> sectors[i].direction[3], sky)
+par_summary(result) = (
+    total=sum(result.fluxes.par),
+    near_zenith=result.fluxes.par[zenith],
+)
+(standard=par_summary(step), uniform=par_summary(uniform))
+```
+
+Both skies give about **463.14 W m⁻²** of horizontal PAR, including the
+direct beam. The zenith sector contributes **6.92 W m⁻²** with `StandardSky`
+and **5.45 W m⁻²** with `UniformSky`. The overcast sky sends more diffuse
+light from overhead while conserving the total supplied by the weather step.
 
 | Choice from SkyDomes | Distribution of diffuse radiation |
 |---|---|
