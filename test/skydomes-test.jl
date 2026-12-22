@@ -149,11 +149,11 @@ end
             @test cache_summary(sim).cached_turtle_count == 1
         end
         diffuse = SD.discrete_sky(; Idir=0., Idif=(PAR=80., NIR=100.), alpha=-233., dome_method=dome)
-        step = run_light(sim, diffuse; step_duration_seconds=600.)
-        @test step.sky.direct_fraction == 0.
-        @test step.light_vector === nothing
-        @test sum(step.fluxes.par) ≈ 80.
-        @test sum(step.fluxes.nir) ≈ 100.
+        diffuse_step = run_light(sim, diffuse; step_duration_seconds=600.)
+        @test diffuse_step.sky.direct_fraction == 0.
+        @test diffuse_step.light_vector === nothing
+        @test sum(diffuse_step.fluxes.par) ≈ 80.
+        @test sum(diffuse_step.fluxes.nir) ≈ 100.
         @test_throws ArgumentError solve(SD.discrete_sky(; Idir=0., Idif=(PAR=80.,), alpha=127.))
     end
 end
