@@ -167,7 +167,7 @@ function test_raster_light_vectors(device)
                 ArchimedLight.TurtleSector(2, (0.8, 0., 0.6), 0.25, :sky),
                 ArchimedLight.TurtleSector(3, (0., y, 0.8), 0., :sun),
             ])
-            solve(model) = run_light(model, grid, fluxes; step_duration_seconds=600.,
+            solve(model) = ArchimedLight._run_light_prescribed(model, grid, fluxes; step_duration_seconds=600.,
                 light_vector_nodes=(:Bud,))
             actual = solve(sim)
             reference = solve(LightSimulation(scene, models; options=sim.options))

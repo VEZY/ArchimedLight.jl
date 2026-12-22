@@ -40,8 +40,8 @@ function test_opaque_gpu(device)
             cpu = AL.LightSimulation(scene, models; options)
             gpu = AL.LightSimulation(scene, models; options, interception_backend=backend(:auto))
             for x in (-0.8, 0.8, -0.8)
-                expected = AL.run_light(cpu, grid(x), flux; step_duration_seconds=60., light_vector_nodes=:all)
-                actual = AL.run_light(gpu, grid(x), flux; step_duration_seconds=60., light_vector_nodes=:all)
+                expected = AL._run_light_prescribed(cpu, grid(x), flux; step_duration_seconds=60., light_vector_nodes=:all)
+                actual = AL._run_light_prescribed(gpu, grid(x), flux; step_duration_seconds=60., light_vector_nodes=:all)
                 @test gpu.cache.resolved_interception_backend isa AL.RasterGPUBackend
                 @test gpu.cache.rastergpu_data.backend === device
                 @test gpu.cache.rastergpu_data.opaque !== nothing
@@ -113,8 +113,8 @@ function test_opaque_gpu(device)
             surface = AL.models_for("soil" => ("Ground" => material,))
             cpu = AL.LightSimulation(scene, surface; options)
             gpu = AL.LightSimulation(scene, surface; options, interception_backend=backend(:auto))
-            expected = AL.run_light(cpu, zenith, flux; step_duration_seconds=60.)
-            actual = AL.run_light(gpu, zenith, flux; step_duration_seconds=60.)
+            expected = AL._run_light_prescribed(cpu, zenith, flux; step_duration_seconds=60.)
+            actual = AL._run_light_prescribed(gpu, zenith, flux; step_duration_seconds=60.)
             @test actual.first_order.hits_per_node == expected.first_order.hits_per_node
             @test gpu.cache.rastergpu_data.dense_edge_counts_dev === nothing
             @test gpu.cache.rastergpu_data.edge_keys_dev === nothing
@@ -137,8 +137,8 @@ function test_opaque_gpu(device)
             end
             cpu = AL.LightSimulation(scene, models; options)
             gpu = AL.LightSimulation(scene, models; options, interception_backend=backend(:auto))
-            expected = AL.run_light(cpu, zenith, flux; step_duration_seconds=60.)
-            actual = AL.run_light(gpu, zenith, flux; step_duration_seconds=60.)
+            expected = AL._run_light_prescribed(cpu, zenith, flux; step_duration_seconds=60.)
+            actual = AL._run_light_prescribed(gpu, zenith, flux; step_duration_seconds=60.)
             @test count(>(0), values(expected.first_order.incident_power.par)) == 1
             for (id, power) in expected.first_order.incident_power.par
                 @test actual.first_order.incident_power.par[id] ≈ power rtol=2e-5 atol=1e-6
@@ -159,7 +159,7 @@ function test_opaque_gpu(device)
         base = AL.LightOptions(opts; scattering=false, toricity=true, pixel_size=0.03125)
         grouped = AL.LightSimulation(scene, setup; options=AL.LightOptions(base; include_sky_fraction=false),
             interception_backend=backend(:auto))
-        AL.run_light(grouped, zenith, flux; step_duration_seconds=60.)
+        AL._run_light_prescribed(grouped, zenith, flux; step_duration_seconds=60.)
         data = grouped.cache.rastergpu_data
         @test !data.sort_by_face
         @test data.sky_counts_dev === data.sky_area_dev === nothing
@@ -172,13 +172,13 @@ function test_opaque_gpu(device)
         for scattering in (false, true)
             options = AL.LightOptions(base; scattering)
             cpu = AL.LightSimulation(scene, setup; options)
-            expected = AL.run_light(cpu, zenith, flux; step_duration_seconds=60.)
+            expected = AL._run_light_prescribed(cpu, zenith, flux; step_duration_seconds=60.)
             @test all(==(6.25), values(expected.first_order.incident_power.par))
             for tile in (1, 2)
                 ib = AL.RasterGPUBackend(; backend=device, tile_size=tile, top_hit_tile_size=tile,
                     max_hits_per_pixel=8, tile_face_capacity=16, top_hit_tile_face_capacity=16)
                 gpu = AL.LightSimulation(scene, setup; options, interception_backend=ib)
-                actual = AL.run_light(gpu, zenith, flux; step_duration_seconds=60.)
+                actual = AL._run_light_prescribed(gpu, zenith, flux; step_duration_seconds=60.)
                 @test actual.first_order.hits_per_node == expected.first_order.hits_per_node
                 @test eltype(gpu.cache.rastergpu_data.sky_counts_dev) === Int32
                 @test actual.first_order.incident_power.par == expected.first_order.incident_power.par
@@ -227,13 +227,13 @@ function test_opaque_gpu(device)
         for material in (AL.translucent(par=0., nir=0.), soil)
             surface = AL.models_for("soil" => ("Ground" => material,))
             cpu = AL.LightSimulation(scene, surface; options)
-            expected = AL.run_light(cpu, zenith, flux; step_duration_seconds=60.)
+            expected = AL._run_light_prescribed(cpu, zenith, flux; step_duration_seconds=60.)
             @test only(values(expected.first_order.hits_per_node)) == 3
             for tile in (1, 2)
                 ib = AL.RasterGPUBackend(; backend=device, tile_size=tile, top_hit_tile_size=tile,
                     max_hits_per_pixel=8, tile_face_capacity=16, top_hit_tile_face_capacity=16)
                 gpu = AL.LightSimulation(scene, surface; options, interception_backend=ib)
-                actual = AL.run_light(gpu, zenith, flux; step_duration_seconds=60.)
+                actual = AL._run_light_prescribed(gpu, zenith, flux; step_duration_seconds=60.)
                 @test actual.first_order.hits_per_node == expected.first_order.hits_per_node
                 @test only(values(actual.first_order.incident_power.par)) ≈
                       only(values(expected.first_order.incident_power.par)) rtol=1e-5

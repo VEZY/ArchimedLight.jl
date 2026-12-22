@@ -1622,6 +1622,8 @@ function _single_band_flux(
     turtle::TurtleGrid,
     options::LightOptions;
     resolved_step::Union{Nothing,ResolvedMeteoStep}=nothing,
+    reference::Union{Nothing,DirectionalFluxes}=nothing,
+    diffuse_sky=nothing,
 )
     total_irradiance <= 0.0 && return zeros(Float64, length(turtle.sectors))
 
@@ -1630,13 +1632,11 @@ function _single_band_flux(
     # for clearness-only rows: re-running `_radiation_substeps` with a temporary
     # custom-band SkyState would otherwise replace the supplied custom-band
     # magnitude with a newly derived total shortwave irradiance.
-    reference = compute_directional_fluxes(
-        meteo_row,
-        sky,
-        turtle,
-        options;
-        resolved_step=resolved_step,
-    )
+    if reference === nothing
+        reference = compute_directional_fluxes(
+            meteo_row, sky, turtle, options; resolved_step, diffuse_sky,
+        )
+    end
     reference_sw = reference.par .+ reference.nir
     reference_total = sum(reference_sw)
     if reference_total > 0.0
@@ -1653,7 +1653,7 @@ function _single_band_flux(
         sky.direct_fraction,
         sky.diffuse_fraction,
     )
-    compute_directional_fluxes(tmp, turtle, options).par
+    compute_directional_fluxes(tmp, turtle, options; diffuse_sky).par
 end
 
 const _ExtraBandLightResult = Tuple{
@@ -1676,6 +1676,8 @@ function _compute_extra_band_light(
     responses_cache::Union{Nothing,SectorResponsesCache}=nothing,
     prepared::Union{Nothing,PreparedInterceptionData}=nothing,
     resolved_step::Union{Nothing,ResolvedMeteoStep}=nothing,
+    reference::Union{Nothing,DirectionalFluxes}=nothing,
+    diffuse_sky=nothing,
 )
     extras_irr =
         meteo_row === nothing ? Dict{String,Float64}() :
@@ -1704,7 +1706,7 @@ function _compute_extra_band_light(
             sky,
             turtle,
             options;
-            resolved_step=resolved_step,
+            resolved_step, reference, diffuse_sky,
         )
         first_band =
             if responses_cache === nothing
@@ -2337,7 +2339,9 @@ function cache_summary(cache::LightSimulationCache)
     )
 end
 
-mutable struct LightSimulation
+mutable struct LightSimulation{M,D}
+    const sky_model::M
+    diffuse_sky::D
     scene::PlantGeom.SceneGeometry
     models::LightModels
     options::LightOptions
@@ -2350,7 +2354,7 @@ mutable struct LightSimulation
 end
 
 """
-    LightSimulation(scene, models; options=LightOptions(), kwargs...)
+    LightSimulation(scene, models; options=LightOptions(), sky_model=nothing, kwargs...)
 
 Create a reusable light simulation. Expensive geometry preparation and radiation
 caches are built lazily by [`run_light`](@ref).
@@ -2364,6 +2368,9 @@ Keywords:
 
 - `options`: [`LightOptions`](@ref) controlling interception, scattering, and
   caching.
+- `sky_model`: optional diffuse radiance model. The default `nothing` uses the
+  built-in ARCHIMED model. With SkyDomes loaded, pass e.g. `StandardSky()`
+  or `UniformSky()`. This affects weather and `SkyState` inputs only.
 - `interception_backend`: interception backend selector or backend instance.
   The default is `:raster_cpu`.
 - `scattering_mode`: scattering algorithm selector. The default is `:raycast`.
@@ -2375,12 +2382,15 @@ function LightSimulation(
     scene::PlantGeom.SceneGeometry,
     models;
     options::LightOptions=LightOptions(),
+    sky_model=nothing,
     interception_backend=:raster_cpu,
     scattering_mode::Symbol=:raycast,
     scattering_backend::Union{Nothing,ScatteringBackend}=nothing,
     memory_limit_bytes=nothing,
 )
     LightSimulation(
+        sky_model,
+        _prepare_diffuse_sky(sky_model, options),
         scene,
         prepare_models(models),
         options,
@@ -2494,8 +2504,10 @@ Arguments:
 - `new_options`: replacement [`LightOptions`](@ref).
 """
 function update_options!(sim::LightSimulation, new_options::LightOptions)
+    diffuse_sky = _prepare_diffuse_sky(sim.sky_model, new_options)
     _drop_light_cache!(sim)
     sim.options = new_options
+    sim.diffuse_sky = diffuse_sky
     return sim
 end
 
@@ -3516,6 +3528,8 @@ function _compute_extra_band_light_cached(
     sky::SkyState,
     turtle::TurtleGrid,
     resolved_step::ResolvedMeteoStep,
+    reference::DirectionalFluxes,
+    diffuse_sky,
 )
     extras_irr = _extra_band_irradiance(resolved_step, meteo_row, cache.options)
     _include_emitter_extra_bands!(
@@ -3538,7 +3552,7 @@ function _compute_extra_band_light_cached(
             sky,
             turtle,
             cache.options;
-            resolved_step=resolved_step,
+            resolved_step, reference, diffuse_sky,
         )
         first_band = _combine_sector_responses(
             entry.responses_cache,
@@ -3733,6 +3747,7 @@ end
 function _run_light_step_cached(
     cache::LightSimulationCache,
     meteo_row;
+    diffuse_sky=nothing,
     light_vector_nodes=nothing,
     use_full_response::Bool=(cache.mode != :topology_fallback),
     check_boundaries::Bool=cache.options.check_meteo_boundaries,
@@ -3765,6 +3780,7 @@ function _run_light_step_cached(
         sky,
         turtle,
         options;
+        diffuse_sky,
         check_boundaries=check_boundaries,
         resolved_step=resolved,
     )
@@ -3790,6 +3806,8 @@ function _run_light_step_cached(
                 sky,
                 turtle,
                 resolved,
+                fluxes,
+                diffuse_sky,
             )::_ExtraBandLightResult
     else
         # Infer this orchestration with a fixed host result, then specialize the
@@ -3831,6 +3849,8 @@ function _run_light_step_cached(
                 responses_cache=responses_cache,
                 prepared=prepared,
                 resolved_step=resolved,
+                reference=fluxes,
+                diffuse_sky,
             )::_ExtraBandLightResult
     end
     nir_interception || (first = _disable_nir_first_order_local(first))
@@ -3847,13 +3867,14 @@ function _run_light_sky_cached(
     cache::LightSimulationCache,
     sky::SkyState;
     step_duration_seconds::Real,
+    diffuse_sky=nothing,
     light_vector_nodes=nothing,
     use_full_response::Bool=(cache.mode != :topology_fallback),
 )
     options = cache.options
     _nir_interception_enabled_local(options) || (sky = _disable_nir_sky_local(sky))
     turtle = build_turtle(options, sky)
-    fluxes = compute_directional_fluxes(sky, turtle, options)
+    fluxes = compute_directional_fluxes(sky, turtle, options; diffuse_sky)
     return _run_light_turtle_cached(
         cache,
         sky,
@@ -3866,7 +3887,7 @@ function _run_light_sky_cached(
 end
 
 # One light step from a turtle and its directional fluxes, shared by
-# `run_light(sim, ::SkyState)` and `run_light(sim, ::TurtleGrid, ::DirectionalFluxes)`.
+# native SkyState inputs and skies supplied by package extensions.
 # Without a meteo row, `sky` only labels the result: the extra-band pass gives
 # every extra band zero irradiance and so never reads it.
 function _run_light_turtle_cached(
@@ -3972,6 +3993,7 @@ function _run_light_series_resolved(
     cache::LightSimulationCache,
     rows_eff::PlantMeteo.TimeStepTable,
     resolved_steps::Vector{ResolvedMeteoStep};
+    diffuse_sky=nothing,
     light_vector_nodes=nothing,
     use_full_response::Bool=(cache.mode != :topology_fallback),
     check_boundaries::Bool=cache.options.check_meteo_boundaries,
@@ -3997,6 +4019,7 @@ function _run_light_series_resolved(
         out[i] = _run_light_step_cached(
             cache,
             row;
+            diffuse_sky,
             light_vector_nodes,
             use_full_response=use_full_response,
             check_boundaries=check_boundaries,
@@ -4033,6 +4056,7 @@ function _run_light_series_sim(
         cache,
         rows_eff,
         resolved_steps;
+        diffuse_sky=sim.diffuse_sky,
         light_vector_nodes,
         use_full_response=_use_full_response_for_sim(sim, cache),
         check_boundaries=check_boundaries,
@@ -4084,6 +4108,7 @@ function run_light(
     return _run_light_step_cached(
         cache,
         meteo_or_row;
+        diffuse_sky=sim.diffuse_sky,
         light_vector_nodes,
         use_full_response=_use_full_response_for_sim(sim, cache),
         check_boundaries=check_boundaries,
@@ -4117,63 +4142,15 @@ function run_light(sim::LightSimulation, sky::SkyState; step_duration_seconds=no
     return _run_light_sky_cached(
         cache,
         sky;
+        diffuse_sky=sim.diffuse_sky,
         light_vector_nodes,
         step_duration_seconds=step_duration_seconds,
         use_full_response=_use_full_response_for_sim(sim, cache),
     )
 end
 
-"""
-    run_light(sim, turtle::ArchimedLight.TurtleGrid, fluxes::ArchimedLight.DirectionalFluxes;
-              step_duration_seconds, light_vector_nodes=nothing)
-
-Run one step with directions and irradiances supplied by a sky model. Using
-the grid and fluxes generated from a [`SkyState`](@ref) gives the same light
-budget as `run_light(sim, sky)`. When the radiation cache is active,
-steps with the same sky sectors reuse their responses. Only the sun response
-is recomputed when the sun moves.
-
-Arguments:
-
-- `sim`: [`LightSimulation`](@ref) containing the scene, models, options, and
-  lazy cache.
-- `turtle`: the sky discretization, laid out as `ArchimedLight.build_turtle`
-  lays it out. Sector `i` has id `i`. Each direction is a ground-to-sky unit
-  vector in scene coordinates, with a positive vertical component. Sectors with
-  source `:sky` are fixed. Provide at least one. Their weights are shares of
-  the hemisphere's solid angle and sum to 1. An optional `:sun` sector comes
-  last and carries the direct beam. Its weight is unused. A sun sector
-  requires `all_in_turtle=false` in the options.
-- `fluxes`: PAR and NIR irradiance of each sector on a horizontal plane, in
-  `W m^-2`, with `fluxes.sector_ids` equal to the sector ids. If NIR
-  interception is disabled in the options, the NIR fluxes are ignored, as for
-  a `SkyState`.
-
-Keywords:
-
-- `step_duration_seconds`: duration of the step in seconds. This is required
-  for energy integration.
-- `light_vector_nodes` selects organ types, geometry IDs or `:all` on either
-  raster backend. The mean direction uses the incident PAR power from each
-  sector, including the sun. Supply PAR fluxes with the sector weights
-  already applied. The default skips this calculation.
-
-The simulation copies the input sectors and fluxes. The returned `sky` is a
-summary for display. It sums PAR and NIR irradiance and reports the explicit
-sun's share of total shortwave irradiance as the direct fraction. Sun angles
-are geographic. Without a sun sector both angles are `NaN` and all flux is
-reported as diffuse. With `include_sky_fraction=true`, geometric visibility
-uses the solid-angle weights of the sky sectors and excludes the sun.
-
-# Examples
-
-```julia
-turtle = ArchimedLight.build_turtle(options, sky)
-fluxes = ArchimedLight.compute_directional_fluxes(sky, turtle, options)
-step = run_light(sim, turtle, fluxes; step_duration_seconds=1800.0)
-```
-"""
-function run_light(
+# The sector layout and cache ownership rules stay private to ArchimedLight.
+function _run_light_prescribed(
     sim::LightSimulation,
     turtle::TurtleGrid,
     fluxes::DirectionalFluxes;
@@ -4181,8 +4158,8 @@ function run_light(
     light_vector_nodes=nothing,
 )
     step_duration_seconds === nothing && throw(ArgumentError(
-        "run_light(sim, turtle, fluxes) requires `step_duration_seconds`, for example " *
-        "`run_light(sim, turtle, fluxes; step_duration_seconds=1800.0)`.",
+        "A discretized sky requires `step_duration_seconds`, for example " *
+        "`run_light(sim, sky; step_duration_seconds=1800.0)`.",
     ))
     duration = _duration_seconds_strict(
         step_duration_seconds;
@@ -4201,7 +4178,7 @@ function run_light(
     )
 end
 
-# Validate a turtle and its fluxes given by the user, and return copies laid out
+# Validate a turtle and its fluxes supplied by an extension, and return copies laid out
 # as `build_turtle` and `compute_directional_fluxes` lay out their own.
 #
 # The radiation cache relies on this layout without checking it: it matches
@@ -4373,6 +4350,7 @@ function run_light(
         out[i] = _run_light_sky_cached(
             cache,
             sky;
+            diffuse_sky=sim.diffuse_sky,
             light_vector_nodes,
             step_duration_seconds=duration,
             use_full_response=use_full_response,

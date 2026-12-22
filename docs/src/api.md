@@ -79,6 +79,56 @@ end
 update_scene!(sim, new_scene)
 ```
 
+## Choosing a diffuse sky model
+
+To compare diffuse sky distributions on the same scene, install SkyDomes 1.1
+or later in your project and load it alongside ArchimedLight. This example
+uses the bundled coffee scene and a 1 cm pixel size.
+
+!!! warning "Supply horizontal irradiance in W m⁻²"
+    ArchimedLight reads PAR and NIR irradiances in **W m⁻²** from weather
+    data or a `SkyState`. The SkyDomes model supplies dimensionless weights
+    for diffuse radiation. If your PAR sensor reports photon flux density
+    (PPFD) in µmol photons m⁻² s⁻¹, convert it to W m⁻² before simulation.
+
+```julia
+using ArchimedLight
+import SkyDomes
+
+config = joinpath(pkgdir(ArchimedLight), "example_2", "config.yml")
+sim, meteo = read_simulation(config; sky_model=SkyDomes.StandardSky())
+update_options!(sim, LightOptions(sim.options; pixel_size=0.01))
+step = run_light(sim, first(meteo))
+sum(step.fluxes.par)  # horizontal PAR in W m⁻²
+```
+
+For an in-memory scene, pass `sky_model` to
+`LightSimulation(scene, models; sky_model=SkyDomes.UniformSky())`.
+Omit it to use the built-in ARCHIMED model without installing SkyDomes.
+
+| Choice from SkyDomes | Distribution of diffuse radiation |
+|---|---|
+| `UniformSky()` | Constant radiance. Horizontal irradiance decreases towards the horizon. |
+| `StandardSky()` | Overcast sky, brighter towards the zenith. |
+| `CIE(type=12, θₛ=35.0, Φₛ=80.0)` | A fixed CIE distribution with the specified solar zenith and azimuth in degrees. |
+| `ArchimedSky` | Follows the sun and diffuse fraction at every weather substep or supplied `SkyState`. |
+
+As in SkyDomes, an **instance** keeps its parameters. In particular,
+`ArchimedSky()` fixes the diffuse fraction used to shape the sky at 1.
+Use the **type** `ArchimedSky` for a changing sky. The direct beam always
+follows the sun supplied by ArchimedLight.
+
+For weather and `SkyState`, the chosen model distributes the diffuse part of each band.
+ArchimedLight still determines the direct and diffuse totals, solar path,
+scene rotation and time integration. Fixed distributions are computed
+once and refreshed by `update_options!`. The model applies to weather and
+`SkyState` inputs for triangle scenes. The supported turtle sizes are 1, 6,
+16, 46, 136 and 406, with `java_logged_turtle_dirs=false`.
+
+Use `sky_model` to select the distribution. Supply the actual irradiances
+as weather data or a `SkyState`. The simulation reuses fixed sky responses
+as the sun moves when `cache_radiation=true` and the responses fit in memory.
+
 ## Input Loading
 
 Use these when your workflow starts from files or existing tables. The names in
@@ -391,55 +441,6 @@ series = run_light(sim, skies; step_duration_seconds=[900.0, 1800.0, 900.0])
 
 The result order matches `skies`, and the prepared scene and radiation cache
 are reused throughout the series.
-
-### Supplying a discretized sky
-
-To use an external sky model, pass an `ArchimedLight.TurtleGrid` and an
-`ArchimedLight.DirectionalFluxes` to `run_light`. For example, these inputs
-reproduce the light budget of the `SkyState` above and request a PAR-weighted
-direction for each receiver.
-
-```julia
-turtle = ArchimedLight.build_turtle(options, sky)
-fluxes = ArchimedLight.compute_directional_fluxes(sky, turtle, options)
-step = run_light(sim, turtle, fluxes; step_duration_seconds=1800.0, light_vector_nodes=:all)
-```
-
-Number the sectors from 1 in grid order and use the same IDs in the fluxes.
-Each `ArchimedLight.TurtleSector` points upwards in scene coordinates.
-The `:sky` weights are solid-angle shares that sum to 1. With
-`all_in_turtle=false`, an optional `:sun` sector comes last.
-
-For example, suppose a sky model reports 20 and 30 W m⁻² of horizontal PAR
-from two diffuse sectors, plus 50 W m⁻² of direct PAR. The corresponding
-NIR inputs are 10, 15 and 80 W m⁻². These illustrative fluxes already
-include each sector’s weight. Use a finer grid for quantitative work.
-
-```julia
-sectors = [
-    ArchimedLight.TurtleSector(1, (0.0, 0.0, 1.0), 0.75, :sky),
-    ArchimedLight.TurtleSector(2, (0.8, 0.0, 0.6), 0.25, :sky),
-    ArchimedLight.TurtleSector(3, (0.0, 0.6, 0.8), 0.00, :sun),
-]
-grid = ArchimedLight.TurtleGrid(sectors)
-fluxes = ArchimedLight.DirectionalFluxes([1, 2, 3], [20., 30., 50.], [10., 15., 80.])
-step = run_light(sim, grid, fluxes; step_duration_seconds=600., light_vector_nodes=:all)
-```
-
-The sun covers zero solid angle in this grid and contributes half of the
-incoming PAR. The receiver's `light_vector` depends on the PAR that reaches
-it after shading. The [geometric sky view](outputs.md) combines each
-diffuse weight with the visible projected area and direction.
-
-With `cache_radiation=true`, both [CPU and GPU rasterizers](gpu_backends.md)
-can reuse the visibility of the fixed sky sectors while the sun moves.
-Changing only the fluxes requires no new projection if the responses fit
-in the radiation cache.
-
-The returned `step.sky` summarizes the supplied fluxes. Its direct fraction
-is the explicit sun's share of total PAR and NIR irradiance. Sun angles are
-geographic. Without a separate sun, both angles are `NaN` and the summary
-counts all irradiance as diffuse.
 
 ### Low-level cache functions
 

@@ -4,6 +4,9 @@
 
 ### Added
 
+- Choose a diffuse sky model from SkyDomes with the optional `sky_model`
+  keyword on `LightSimulation` or `read_simulation`. Weather and `SkyState`
+  inputs keep the same direct radiation, band totals and time integration.
 - Select metrics by organ type for component tables and CSV exports. In
   PlantSimEngine, route different sets of variables to different organs
   using an explicit `ArchimedLightModel` output schema and `OutputTo`.
@@ -18,11 +21,6 @@
   60,000 faces, subject to a projected grid and memory check. The CPU
   remains the default. Reuse coordinate buffers for each finite projection
   and skip the redundant upload of world coordinates.
-- Run a light step from a sky that is already discretized into a turtle and its
-  directional fluxes with `run_light(sim, turtle, fluxes; step_duration_seconds)`,
-  so that sky models other than `compute_sky` can use the simulation's
-  radiation cache. With the turtle and fluxes that `run_light(sim, sky)` builds
-  itself, both give the same light budget.
 
 ### Changed
 

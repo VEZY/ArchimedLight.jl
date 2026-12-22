@@ -28,12 +28,14 @@ CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
 Metal = "dde4c033-4e86-420c-a63e-0dd931031962"
 Makie = "ee78f7c6-11fb-53f2-987a-cfe4a2b5a57a"
 PlantSimEngine = "9a576370-710b-4269-adf9-4f603a9c6423"
+SkyDomes = "1838625c-7cf7-40c6-898b-904883e4b556"
 
 [extensions]
 ArchimedLightCUDAExt = "CUDA"
 ArchimedLightMetalExt = "Metal"
 ArchimedLightMakieExt = "Makie"
 ArchimedLightPlantSimEngineExt = "PlantSimEngine"
+ArchimedLightSkyDomesExt = "SkyDomes"
 
 [compat]
 CUDA = "5, 6"
@@ -55,6 +57,7 @@ PlantMeteo = "0.9"
 PlantSimEngine = "0.15"
 PlyIO = "1.2.0"
 Serialization = "1"
+SkyDomes = "1.1"
 StaticArrays = "1"
 Tables = "1"
 Test = "1"

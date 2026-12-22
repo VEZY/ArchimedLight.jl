@@ -30,7 +30,7 @@ function test_radiation_cache_gpu(device)
         ids = collect(eachindex(sectors))
         fluxes = AL.DirectionalFluxes(ids, intensity .* [20., 30., 50.][ids],
             intensity .* [10., 15., 80.][ids])
-        AL.run_light(sim, AL.TurtleGrid(sectors), fluxes;
+        ArchimedLight._run_light_prescribed(sim, AL.TurtleGrid(sectors), fluxes;
             step_duration_seconds=600., light_vector_nodes=nodes)
     end
     function compare_map(a, b)

@@ -334,7 +334,15 @@ state is known well enough to reconstruct a plausible sky.
 
 ## `RI_PAR_f` And `RI_NIR_f`
 
-These are the most direct way to prescribe the main ARCHIMED wavebands.
+Supply horizontal irradiance in **W m⁻²** for each band. The same convention
+applies to `SkyState` and to irradiances used with a SkyDomes model.
+
+!!! warning "Check what your PAR sensor measures"
+    If the sensor reports photosynthetic photon flux density (PPFD) in
+    µmol photons m⁻² s⁻¹, convert it to W m⁻² using a conversion appropriate
+    for the light spectrum before filling `Ri_PAR_f`. A value of `350` in
+    this field always means 350 W m⁻². Range checks cannot detect a unit
+    mix-up reliably.
 
 ### From Files
 

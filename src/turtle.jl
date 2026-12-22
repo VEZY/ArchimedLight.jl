@@ -367,6 +367,19 @@ end
     return b * max(sec_up[3], 0.0)
 end
 
+# Optional sky models change the angular distribution of diffuse irradiance
+# only. The native path does not construct an external dome or cache weights.
+_prepare_diffuse_sky(::Nothing, options::LightOptions) = nothing
+function _prepare_diffuse_sky(model, options::LightOptions)
+    throw(ArgumentError(
+        "Unsupported sky_model $(repr(model)). Use nothing or load SkyDomes and " *
+        "pass a radiance model such as SkyDomes.StandardSky().",
+    ))
+end
+
+_diffuse_weights(::Nothing, sky, turtle, sky_ids, options) =
+    _diffuse_weights_java_like(sky, turtle, sky_ids, options)
+
 function _diffuse_weights_java_like(sky::SkyState, turtle::TurtleGrid, sky_ids::Vector{Int}, options::LightOptions)
     isempty(sky_ids) && return Float64[]
     sun_up = _scene_local_sun_direction(sky, options)
@@ -437,8 +450,7 @@ function _geographic_direction(direction, options::LightOptions)
     StaticArrays.SVector{3,Float64}(c * x - s * y, s * x + c * y, z)
 end
 
-# `SkyState` summarizing a turtle and its fluxes, for results of
-# `run_light(sim, turtle, fluxes)`, which have no `SkyState` of their own. PAR and
+# Summarize prescribed sectors, which have no SkyState of their own. PAR and
 # NIR irradiance are the summed horizontal fluxes. The direct fraction is the sun
 # sector's share of the shortwave flux, and the sun position is the sun sector's
 # direction, rotated back to geographic coordinates. Without a sun sector the
@@ -523,6 +535,7 @@ function compute_directional_fluxes(
     sky::SkyState,
     turtle::TurtleGrid,
     options::LightOptions;
+    diffuse_sky=nothing,
     check_boundaries::Bool=options.check_meteo_boundaries,
     resolved_step::Union{Nothing,ResolvedMeteoStep}=nothing,
 )
@@ -541,7 +554,9 @@ function compute_directional_fluxes(
         resolved_step=resolved,
     )
     step_duration_h = end_h - start_h
-    (isempty(substeps) || step_duration_h <= 0.0) && return compute_directional_fluxes(sky, turtle, options)
+    if isempty(substeps) || step_duration_h <= 0.0
+        return compute_directional_fluxes(sky, turtle, options; diffuse_sky)
+    end
 
     explicit_direct_fraction =
         resolved.direct_fraction === nothing ? NaN : resolved.direct_fraction
@@ -570,7 +585,7 @@ function compute_directional_fluxes(
             direct_fraction_sub,
             1.0 - direct_fraction_sub,
         )
-        flux_sub = compute_directional_fluxes(sky_sub, turtle, options)
+        flux_sub = compute_directional_fluxes(sky_sub, turtle, options; diffuse_sky)
         @inbounds for i in 1:n
             par_acc[i] += flux_sub.par[i] * ss.duration
             nir_acc[i] += flux_sub.nir[i] * ss.duration
@@ -586,10 +601,12 @@ end
 """
     compute_directional_fluxes(sky, turtle, options)::DirectionalFluxes
 
-Project sky-level PAR/NIR irradiance to each turtle sector using Java-compatible diffuse and
-direct distribution rules.
+Project sky-level PAR/NIR irradiance to each turtle sector. By default both
+diffuse and direct radiation follow the Java distribution rules.
 """
-function compute_directional_fluxes(sky::SkyState, turtle::TurtleGrid, options::LightOptions)
+function compute_directional_fluxes(
+    sky::SkyState, turtle::TurtleGrid, options::LightOptions; diffuse_sky=nothing,
+)
     n = length(turtle.sectors)
     par = zeros(Float64, n)
     nir = zeros(Float64, n)
@@ -603,8 +620,8 @@ function compute_directional_fluxes(sky::SkyState, turtle::TurtleGrid, options::
     nir_dir = sky.ri_nir_f * sky.direct_fraction
 
     sky_wsum = sum(turtle.sectors[i].weight for i in sky_ids)
-    if !isempty(sky_ids)
-        wdiff = _diffuse_weights_java_like(sky, turtle, sky_ids, options)
+    if !isempty(sky_ids) && !(iszero(par_diff) && iszero(nir_diff))
+        wdiff = _diffuse_weights(diffuse_sky, sky, turtle, sky_ids, options)
         for (k, i) in enumerate(sky_ids)
             par[i] += par_diff * wdiff[k]
             nir[i] += nir_diff * wdiff[k]
