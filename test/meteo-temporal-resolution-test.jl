@@ -28,6 +28,36 @@
         [(7.75, 8.25), (8.25, 8.75), (9.25, 9.75)]
 end
 
+@testitem "Weather files use the same interval rules as tables" tags=[:meteo, :fast, :temporal_resolution] begin
+    using Dates
+    mktempdir() do directory
+        file = joinpath(directory, "meteo.csv")
+        function weather(hours; column="", values=("", "", ""))
+            open(file, "w") do io
+                println(io, "#' latitude: 43.6")
+                println(io, "date;T;Wind;Rh;clearness;Ri_SW_f", column)
+                for (hour, value) in zip(hours, values)
+                    println(io, "2026-06-01T", hour, ":00;25.0;1.0;0.6;0.5;500.0", value)
+                end
+            end
+            ArchimedLight.read_meteo(file)
+        end
+        irregular = ("08:00", "08:30", "09:30")
+        @test_throws ArgumentError weather(irregular)
+        @test_throws ArgumentError weather(("08:00", "08:00", "08:30"))
+        regular = weather(("08:00", "08:30", "09:00"))
+        @test first(regular).date == DateTime(2026, 6, 1, 8)
+        seconds(rows) = [ArchimedLight._positive_duration_seconds(row.duration) for row in rows]
+        @test seconds(regular) == fill(1800.0, 3)
+        for column in (";duration", ";step_duration")
+            rows = weather(irregular; column, values=(";1800", ";3600", ";3600"))
+            @test seconds(rows) == [1800.0, 3600.0, 3600.0]
+        end
+        bounded = weather(irregular; column=";hour_end", values=(";08:30:00", ";09:30:00", ";10:30:00"))
+        @test seconds(bounded) == [1800.0, 3600.0, 3600.0]
+    end
+end
+
 @testitem "Temporal inputs are strict only when astronomy needs them" tags=[:meteo, :fast, :temporal_resolution] begin
     options = ArchimedLight.LightOptions(turtle_sectors=6, all_in_turtle=false)
     explicit = (

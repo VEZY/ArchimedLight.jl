@@ -191,6 +191,8 @@ explicit interval bounds. For example, contiguous measurements starting at
 08:00, 08:30 and 09:30 and ending at 10:30 need
 `duration = [1800.0, 3600.0, 3600.0]` in seconds. Shorter explicit durations
 can represent gaps. The last timestamp alone cannot establish the final end.
+These rules also apply when reading a weather CSV. A table already constructed
+with a duration column supplies explicit intervals to ArchimedLight.
 
 For example, Open-Meteo labels its hourly radiation with the **end** of the
 averaging interval: radiation timestamped 19:00 represents 18:00–19:00.
