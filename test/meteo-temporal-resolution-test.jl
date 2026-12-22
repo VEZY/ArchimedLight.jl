@@ -47,7 +47,7 @@ end
         @test_throws ArgumentError weather(("08:00", "08:00", "08:30"))
         regular = weather(("08:00", "08:30", "09:00"))
         @test first(regular).date == DateTime(2026, 6, 1, 8)
-        seconds(rows) = [ArchimedLight._positive_duration_seconds(row.duration) for row in rows]
+        seconds(rows) = [ArchimedLight._duration_seconds_strict(row.duration) for row in rows]
         @test seconds(regular) == fill(1800.0, 3)
         for column in (";duration", ";step_duration")
             rows = weather(irregular; column, values=(";1800", ";3600", ";3600"))
