@@ -34,6 +34,20 @@
     @test step.fluxes.par[1:end-1] ≈ 80.0 .* z ./ sum(z)
     @test_throws ArgumentError LightSimulation(scene, models; options=opts, sky_model=:unknown)
     @test_throws ArgumentError LightSimulation(scene, models; options=opts, sky_model=SD.discrete_sky())
+    mktempdir() do directory
+        file = joinpath(directory, "config.yml")
+        for (setting, expected) in (("", false), ("java_logged_turtle_dirs: false", false),
+                                    ("java_logged_turtle_dirs: true", true))
+            write(file, "sky_sectors: 6\n", setting, "\n")
+            options = ArchimedLight.read_options(file)
+            @test options.java_logged_turtle_dirs === expected
+            if expected
+                @test_throws ArgumentError LightSimulation(scene, models; options, sky_model=SD.UniformSky())
+            else
+                @test LightSimulation(scene, models; options, sky_model=SD.UniformSky()).options === options
+            end
+        end
+    end
     cache = sim.cache
     @test_throws ArgumentError update_options!(sim, LightOptions(opts; turtle_sectors=10))
     @test_throws ArgumentError update_options!(sim, LightOptions(opts; java_logged_turtle_dirs=true))

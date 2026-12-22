@@ -2438,8 +2438,10 @@ end
     pys::Float32,
 )
     dz = -z / dirz
-    xw = x + dirx * dz
-    yw = y + diry * dz
+    # Round the product before the translation, as in the CPU rasterizer.
+    # CUDA can otherwise contract the two operations and shift a pixel boundary.
+    xw = x + fma(dirx, dz, 0.0f0)
+    yw = y + fma(diry, dz, 0.0f0)
     return xw, yw, (xw - ox) / pxs, (yw - oy) / pys, z
 end
 
@@ -2517,7 +2519,8 @@ end
     i >= ceil(Int, pminx) || return ymin, ymax
     i <= floor(Int, pmaxx) || return ymin, ymax
     slope = (pmaxy - pminy) / dx
-    yi = slope * (Float32(i) - pminx) + pminy
+    # As in projection, round before the addition that precedes floor.
+    yi = fma(slope, Float32(i) - pminx, 0.0f0) + pminy
     j = trunc(Int, floor(yi) + 0.5f0)
     return min(ymin, j), max(ymax, j)
 end

@@ -15,9 +15,9 @@ lazy = true
     url = "https://zenodo.org/records/21291758/files/benchmark-scenes.tar.gz?download=1"
 
 [archimedlight-release-fixtures]
-git-tree-sha1 = "abb01e9cbd92aa11694797beee94ade6442d0a42"
+git-tree-sha1 = "5e990fb70b6af6148bf92d113ed00e858e8be6ce"
 lazy = true
 
     [[archimedlight-release-fixtures.download]]
-    sha256 = "8f11d6ae25fdd2527dcc381eb4319c339b53c179ca68a618276aa17b7133d940"
-    url = "https://github.com/VEZY/ArchimedLight.jl/releases/download/v0.2.0/archimedlight-release-fixtures-v0.2.0.tar.gz"
+    sha256 = "103f2118b791973735f8a916ef5a0b51c9a68b0b5bb301e9b8305e9dcba10af3"
+    url = "https://github.com/VEZY/ArchimedLight.jl/releases/download/fixtures-zenith-5e990fb7/archimedlight-release-fixtures-zenith-5e990fb7.tar.gz"

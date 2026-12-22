@@ -308,6 +308,7 @@ function read_options(path::AbstractString)
         ),
         nir_interception=_as_bool(get(raw, "nir_interception", true), true),
         nir_scattering=_as_bool(get(raw, "nir_scattering", true), true),
+        java_logged_turtle_dirs=_as_bool(get(raw, "java_logged_turtle_dirs", false), false),
         meteo_range=begin
             v = get(raw, "meteo_range", nothing)
             v === nothing ? nothing : strip(string(v))
@@ -581,10 +582,20 @@ function _table_column(data, name::Symbol)
     Tables.getcolumn(Tables.columns(data), name)
 end
 
+# CSV 1 can supply high-resolution timestamps. PlantMeteo 0.9 treats
+# unrecognized date values as calendar dates and drops their time of day.
+function _meteo_date_column(values)
+    T = Base.nonmissingtype(eltype(values))
+    if T <: Dates.AbstractDateTime && T !== Dates.DateTime
+        return map(value -> ismissing(value) ? missing : Dates.DateTime(value), values)
+    end
+    return values
+end
+
 function _normalize_raw_meteo_dates(data)
     :date in Tables.columnnames(data) || return data
     hour_fmt = Dates.DateFormat("HH:MM:SS")
-    date_only = (; date=data.date)
+    date_only = (; date=_meteo_date_column(data.date))
     for date_fmt in (
         Dates.DateFormat("yyyy-mm-ddTHH:MM:SS.s"),
         Dates.DateFormat("yyyy/mm/dd"),
@@ -614,6 +625,38 @@ function _with_meteo_metadata(table::PlantMeteo.TimeStepTable, metadata)
     PlantMeteo.TimeStepTable(getfield(table, :names), meta, getfield(table, :ts))
 end
 
+function _regular_datetime_interval(times)
+    length(times) >= 2 || throw(ArgumentError(
+        "A single DateTime needs a duration or explicit interval bounds.",
+    ))
+    # A previous gap need not be the duration of a start-labelled interval.
+    # Only a regular series gives us a common step for both end rows.
+    interval = times[2] - times[1]
+    if interval <= Dates.Millisecond(0) ||
+       any(i -> times[i] - times[i-1] != interval, 3:length(times))
+        throw(ArgumentError(
+            "Cannot infer radiation intervals from irregular or non-increasing DateTime values. " *
+            "Supply a positive `duration` or `step_duration` for each row, or explicit interval bounds.",
+        ))
+    end
+    return interval
+end
+
+# PlantMeteo calls the duration callback on each explicit value, or on
+# the whole table before it would infer durations from the preceding gaps.
+_meteo_file_duration(value) = value
+function _meteo_file_duration(data::NamedTuple)
+    hasproperty(data, :step_duration) && return data.step_duration
+    if !hasproperty(data, :hour_end)
+        times = hasproperty(data, :DateTime) ? data.DateTime : data.date
+        if all(value -> value isa Dates.DateTime, times)
+            interval = _regular_datetime_interval(times)
+            return fill(Dates.canonicalize(interval), length(times))
+        end
+    end
+    return PlantMeteo.compute_duration(data)
+end
+
 function _with_inferred_datetime_durations(data)
     columns = Tables.columntable(data)
     names = Tables.columnnames(columns)
@@ -624,18 +667,8 @@ function _with_inferred_datetime_durations(data)
     timestamps = getproperty(columns, time_name)
     length(timestamps) >= 2 || return data
     all(value -> value isa Dates.DateTime, timestamps) || return data
-    # A previous gap need not be the duration of a start-labelled interval.
-    # Only a regular series gives us a common step for both end rows.
-    times = Dates.DateTime[t for t in timestamps]
-    interval = times[2] - times[1]
-    if interval <= Dates.Millisecond(0) ||
-       any(i -> times[i] - times[i-1] != interval, 3:length(times))
-        throw(ArgumentError(
-            "Cannot infer radiation intervals from irregular or non-increasing DateTime values. " *
-            "Supply a positive `duration` or `step_duration` for each row, or explicit interval bounds.",
-        ))
-    end
-    durations = fill(Dates.value(interval) * 1.0e-3, length(times))
+    interval = _regular_datetime_interval(timestamps)
+    durations = fill(Dates.value(interval) * 1.0e-3, length(timestamps))
     with_duration = merge(columns, (duration=durations,))
     return data isa PlantMeteo.TimeStepTable ?
            PlantMeteo.TimeStepTable(with_duration, getfield(data, :metadata)) :
@@ -694,7 +727,8 @@ Arguments:
 function read_meteo(path::AbstractString)
     try
         weather = PlantMeteo.read_weather(
-            path;
+            path, :date => _meteo_date_column => :date;
+            duration=_meteo_file_duration,
             date_formats=(Dates.DateFormat("yyyy/mm/dd"), Dates.DateFormat("yyyy-mm-dd")),
             forward_fill_date=true,
         )

@@ -242,6 +242,38 @@ function test_opaque_gpu(device)
         end
     end
 
+    @testset "Periodic raster rounds products before adding pixel offsets" begin
+        # The edge reaches row 1 in column 6. Contracting (-1/3)*6 + 3 loses a row.
+        # The second triangle projects onto row 4. Contracting 0.6*(-5) + 4 loses a row.
+        cases = (
+            ([(0., 0., 0.), (2.25, 0., 0.), (0., 0.75, 0.)], (0., 0., 1.), 12),
+            ([(0., 3., 4.), (0.5, 4., 4.), (0., 4., 4.)], (0., 0.6, 0.8), 6),
+        )
+        options = AL.LightOptions(opts; scattering=false, toricity=true, pixel_size=0.25)
+        for (points, direction, hits) in cases
+            triangle = GB.Mesh(GB.Point{3,Float64}.(points), GB.TriangleFace{Int}[(1, 2, 3)])
+            scene = PG.make_scene(domain=(0., 0., 4., 4.)) do b
+                PG.add_object!(b, triangle; group="soil", type="Ground", id=1)
+            end
+            sky = AL.TurtleGrid([AL.TurtleSector(1, direction, 1., :sky)])
+            for material in (AL.translucent(par=0., nir=0.), soil)
+                surface = AL.models_for("soil" => ("Ground" => material,))
+                cpu = AL.LightSimulation(scene, surface; options)
+                expected = AL._run_light_prescribed(cpu, sky, flux; step_duration_seconds=60.)
+                @test only(values(expected.first_order.hits_per_node)) == hits
+                for tile in (1, 2)
+                    ib = AL.RasterGPUBackend(; backend=device, tile_size=tile, top_hit_tile_size=tile,
+                        max_hits_per_pixel=8, tile_face_capacity=16, top_hit_tile_face_capacity=16)
+                    gpu = AL.LightSimulation(scene, surface; options, interception_backend=ib)
+                    actual = AL._run_light_prescribed(gpu, sky, flux; step_duration_seconds=60.)
+                    @test actual.first_order.hits_per_node == expected.first_order.hits_per_node
+                    @test only(values(actual.first_order.incident_power.par)) ≈
+                          only(values(expected.first_order.incident_power.par)) rtol=1e-5
+                end
+            end
+        end
+    end
+
     @testset "An unnamed group can contain a light source" begin
         square(z) = quad([(x, y, z) for (x, y) in corners(0.25)])
         zenith = AL.TurtleGrid([AL.TurtleSector(1, (0., 0., 1.), 1., :sky)])

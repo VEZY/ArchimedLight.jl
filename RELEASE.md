@@ -15,13 +15,13 @@ replaces that review or the comparison benchmark against the previous revision.
 
 ## Preparing the 0.4 candidate
 
-Keep the five changes together for qualification. Geometry invalidation affects
-the scene IDs used for selective outputs. A supplied sky also shares the
-radiation cache with the ordinary sky route. Before registering a candidate,
+Qualify the changes together. Geometry invalidation affects
+the scene IDs used for selective outputs. The optional SkyDomes extension changes
+the diffuse weights used by the radiation cache. Before registering a candidate,
 record the results of the following checks on the same revision.
 
 - Run the default suite with PlantGeom 0.21. Repeat the scene lifecycle,
-  output, sky and prescribed-flux tests with PlantGeom 0.20 in a separate
+  output, sky and internal prescribed-flux tests with PlantGeom 0.20 in a separate
   environment. The package supports both series.
 - Follow the [hardware validation instructions](docs/src/gpu_backends.md).
   Require a real Metal device for the Apple run. Check CUDA separately on
@@ -51,6 +51,17 @@ For the user-facing migration, see the [sky-view definition](docs/src/outputs.md
 and [weather interval rules](docs/src/reference_meteo.md). Check a downstream
 growth simulation with per-organ outputs and an energy balance using the
 geometric sky factor before releasing.
+
+### Zenith reference for 0.4
+
+The [zenith dataset](https://github.com/VEZY/ArchimedLight.jl/releases/tag/fixtures-zenith-5e990fb7)
+uses a separate data tag so that the package can download the reference before
+registration. The dataset changes six CSV files for the three cases above.
+Inputs, images and tolerances stay unchanged. Keep the historical asset available
+for reproducing earlier results.
+
+- Artifact tree `5e990fb70b6af6148bf92d113ed00e858e8be6ce`
+- Archive SHA-256 `103f2118b791973735f8a916ef5a0b51c9a68b0b5bb301e9b8305e9dcba10af3`
 
 ## v0.2.0 dependency migration
 
@@ -141,7 +152,7 @@ silhouettes, component area, and barycentres must remain stable.
 
 ## 1. Choose The Version
 
-1. Pick the SemVer version to register, for example `0.1.3`.
+1. Pick the SemVer version to register, for example `0.4.0`.
 2. Update `Project.toml`.
 3. Update citation metadata:
    - `CITATION.cff`
@@ -153,7 +164,7 @@ silhouettes, component area, and barycentres must remain stable.
    - `Artifacts.toml`, if a new release fixture artifact will be published
 
 The git tag produced by Julia registration/TagBot must match the version, for
-example `v0.1.3`.
+example `v0.4.0`.
 
 ## 2. Run The Fast Gate
 
@@ -277,21 +288,23 @@ already contains the accepted references, build a new data-only artifact tarball
 from that checkout:
 
 ```bash
+dataset=fixtures-my-new-dataset
 julia --project=. scripts/build_release_fixture_artifact.jl \
   --test-root /path/to/heavy-test-root \
-  --tarball /tmp/archimedlight-release-fixtures-v0.1.3.tar.gz \
-  --url https://github.com/VEZY/ArchimedLight.jl/releases/download/v0.1.3/archimedlight-release-fixtures-v0.1.3.tar.gz
+  --tarball /tmp/archimedlight-release-fixtures-${dataset}.tar.gz \
+  --url https://github.com/VEZY/ArchimedLight.jl/releases/download/${dataset}/archimedlight-release-fixtures-${dataset}.tar.gz
 ```
 
 If the current Julia outputs are the intended new references, let the script
 refresh them before packaging and binding:
 
 ```bash
+dataset=fixtures-my-new-dataset
 julia --project=. scripts/build_release_fixture_artifact.jl \
   --test-root /path/to/heavy-test-root \
-  --tarball /tmp/archimedlight-release-fixtures-v0.1.3.tar.gz \
+  --tarball /tmp/archimedlight-release-fixtures-${dataset}.tar.gz \
   --refresh-references \
-  --url https://github.com/VEZY/ArchimedLight.jl/releases/download/v0.1.3/archimedlight-release-fixtures-v0.1.3.tar.gz
+  --url https://github.com/VEZY/ArchimedLight.jl/releases/download/${dataset}/archimedlight-release-fixtures-${dataset}.tar.gz
 ```
 
 The script prints the artifact `git-tree-sha1`, tarball `sha256`, and a UTC
@@ -318,10 +331,10 @@ source_root = "/path/to/reviewed-release-fixtures"
 working_root = joinpath(mktempdir(), "release-fixtures")
 cp(source_root, working_root)
 
-version = "0.2.0" # Match the version being released.
-asset = "archimedlight-release-fixtures-v$(version).tar.gz"
+dataset = "fixtures-my-new-dataset" # Choose an unused data tag.
+asset = "archimedlight-release-fixtures-$(dataset).tar.gz"
 tarball = joinpath(tempdir(), asset)
-url = "https://github.com/VEZY/ArchimedLight.jl/releases/download/v$(version)/$(asset)"
+url = "https://github.com/VEZY/ArchimedLight.jl/releases/download/$(dataset)/$(asset)"
 
 include(joinpath(repo_root, "scripts", "build_release_fixture_artifact.jl"))
 main([
@@ -382,7 +395,7 @@ The matrix writes `regression_report.csv` under
 outside the working tree:
 
 ```bash
-ARCHIMEDLIGHT_REGRESSION_REPORT_DIR=/tmp/archimedlight-regression-v0.1.3 \
+ARCHIMEDLIGHT_REGRESSION_REPORT_DIR=/tmp/archimedlight-regression-v0.4.0 \
 julia --project=test test/regression_matrix/runtests.jl
 ```
 
@@ -435,28 +448,20 @@ Repository automation relevant to release:
 
 ## 8. Register The Release
 
-When reusing the existing fixture artifact, register the exact tested `main`
-commit through `Register Package`, let TagBot create its version tag and release,
-then verify the registered install and tagged docs. Do not duplicate or rename
-the historical fixture asset. The pre-registration asset sequence below applies
-only when publishing a newly reviewed fixture dataset.
-
-1. Commit the final release changes and record the exact commit SHA.
-2. Push the release commit to `main` and wait for `Test` and `Docs` to pass.
-3. Tag that exact verified commit as `v0.1.3`, push the tag, and create the
-   GitHub release.
-4. Upload the already-tested release fixture tarball to that release without
-   rebuilding it.
-5. From an empty Julia depot, install the tagged package, download the artifact
-   through `Artifacts.toml`, and run the smoke test.
-6. Dispatch the `Register Package` workflow with version `0.1.3` only after the
-   tagged install and artifact download succeed.
-7. Wait for the Julia General registry PR to pass and merge. If TagBot runs,
-   confirm it recognizes the existing exact tag/release rather than replacing
-   them.
-8. Confirm `Test` and `Docs` pass on the tag.
-9. Confirm the stable docs URL resolves:
-    `https://VEZY.github.io/ArchimedLight.jl/stable`.
+1. For a new dataset, publish the reviewed tarball under its own data tag
+   as a GitHub prerelease. Verify the SHA-256 of a fresh download from the URL
+   in `Artifacts.toml` and the extracted artifact tree. Reuse an existing asset
+   unchanged when its references still apply.
+2. Run the release checks against the published artifact. Confirm the
+   candidate installs in a clean environment and passes the README smoke test.
+3. Merge the reviewed changes, record the exact `main` commit and wait for
+   `Test` and `Docs` to pass. Recheck the version and citation metadata.
+4. Dispatch `Register Package` with the exact version, for example `0.4.0`.
+   Confirm the Julia General registry PR refers to the tested tree.
+5. After General merges the registration, verify that TagBot created the
+   expected tag and GitHub release for that commit.
+6. Confirm `Test` and `Docs` pass on the tag and verify the
+   [stable documentation](https://VEZY.github.io/ArchimedLight.jl/stable/).
 
 ## 9. Post-Release Checks
 
@@ -464,5 +469,4 @@ only when publishing a newly reviewed fixture dataset.
 - Run a small smoke example from the README or Getting Started docs.
 - Confirm the GitHub release notes, citation metadata, and docs all mention the
   same version.
-- If release fixture assets were uploaded after TagBot, verify the GitHub asset
-  checksum still matches `Artifacts.toml`.
+- Verify the installed package can fetch its fixtures through `Artifacts.toml`.
