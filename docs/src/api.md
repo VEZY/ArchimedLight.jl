@@ -125,6 +125,10 @@ once and refreshed by `update_options!`. The model applies to weather and
 `SkyState` inputs for triangle scenes. The supported turtle sizes are 1, 6,
 16, 46, 136 and 406, with `java_logged_turtle_dirs=false`.
 
+Use `sky_model` to select the distribution. Supply the actual irradiances
+as weather data or a `SkyState`. The simulation reuses fixed sky responses
+as the sun moves when `cache_radiation=true` and the responses fit in memory.
+
 ## Input Loading
 
 Use these when your workflow starts from files or existing tables. The names in
@@ -437,59 +441,6 @@ series = run_light(sim, skies; step_duration_seconds=[900.0, 1800.0, 900.0])
 
 The result order matches `skies`, and the prepared scene and radiation cache
 are reused throughout the series.
-
-### Supplying a discretized sky
-
-!!! warning "Check the units of every sector"
-    Pass each sector’s contribution to **horizontal irradiance in W m⁻²**
-    for both PAR and NIR, including the direct beam. SkyDomes preserves the
-    input unit of each band. If you use `SkyDomes.discrete_sky` to prepare
-    these fluxes, supply both `Idir` and `Idif` in W m⁻². Its sector values
-    already include the horizontal projection and sector weighting.
-    ArchimedLight cannot infer units from the values.
-
-Pass a SkyDomes `DiscreteSky` directly to reuse the same sky with
-PlantRayTracer and ArchimedLight. This path requires a SkyDomes version with
-`waveband_names`. With SkyDomes 1.1.0, use [Choosing a diffuse sky model](@ref)
-with weather or a `SkyState`.
-
-```julia
-using ArchimedLight
-import SkyDomes
-
-config = joinpath(pkgdir(ArchimedLight), "example_2", "config.yml")
-sim, _ = read_simulation(config)
-update_options!(sim, LightOptions(sim.options; pixel_size=0.01, all_in_turtle=false))
-
-sky = SkyDomes.discrete_sky(
-    Idir=(PAR=200.0, NIR=250.0), Idif=(PAR=50.0, NIR=60.0),
-    theta_dir=40.0, phi_dir=135.0, alpha=90.0 - sim.options.scene_rotation_deg,
-    sky_model=SkyDomes.StandardSky, dome_method=SkyDomes.turtle(46),
-)
-step = run_light(sim, sky; step_duration_seconds=1800.0, light_vector_nodes=:all)
-sum(step.fluxes.par)  # 250 W m⁻²
-```
-
-Name both bands `PAR` and `NIR` in either order. The sky must be horizontal
-(`alpha_soil=0`) with its X axis aligned to the scene as above. Include diffuse
-sectors even when studying the direct beam. SkyDomes omits them if all
-`Idif` values are zero, so a sun-only sky is unsupported. For a diffuse-only
-sky, use `Idir=0.0` and a named `Idif`. Set `all_in_turtle=false` for a separate sun.
-
-The supplied directions and fluxes take precedence over the simulation’s
-`sky_model`. A separate sun contributes to the PAR-weighted `light_vector`.
-The [geometric sky view](outputs.md) uses the solid angles of the diffuse
-sectors alone.
-
-With `cache_radiation=true`, both [CPU and GPU rasterizers](gpu_backends.md)
-can reuse the visibility of the fixed sky sectors while the sun moves.
-Changing only the fluxes requires no new projection if the responses fit
-in the radiation cache.
-
-The returned `step.sky` summarizes the supplied fluxes. Its direct fraction
-is the explicit sun's share of total PAR and NIR irradiance. Sun angles are
-geographic. Without a separate sun, both angles are `NaN` and the summary
-counts all irradiance as diffuse.
 
 ### Low-level cache functions
 
