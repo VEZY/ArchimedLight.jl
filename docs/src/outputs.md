@@ -15,7 +15,8 @@ Voxel results use the same metric selectors through
 ## 1. In-Memory Outputs: `LightBudget`
 
 The core output of `run_light` for one meteo row is shown below. This example
-uses 1 cm pixels for a quick demonstration and also requests sky visibility.
+uses 1 cm pixels, requests sky visibility and records the direction of
+incoming light on coffee metamers.
 
 ```@example outputs
 using ArchimedLight
@@ -25,7 +26,7 @@ config = joinpath(repo_root, "example_2", "config.yml")
 sim, meteo = read_simulation(config)
 update_options!(sim, LightOptions(sim.options; pixel_size=0.01, include_sky_fraction=true))
 row = first(meteo)
-step = run_light(sim, row)
+step = run_light(sim, row; light_vector_nodes=(:Metamer,))
 budget = step.budget;
 ```
 
@@ -76,10 +77,35 @@ step budget exposes every emitted band, including custom bands, through
 `step.budget.emitter_escaped_energy_per_band[band]`. For PAR and NIR this is the
 corresponding escaped power multiplied by the step duration in seconds.
 
-If you need canopy-view metadata for coupled models, `step.sky_fraction` stores
-the per-node visible-sky fraction when `options.include_sky_fraction=true`.
-When using a YAML config, `read_options` enables that option when
-`component_variables.sky_fraction` or `opf_variables.sky_fraction` is `true`.
+### Longwave sky-view factor
+
+`step.sky_fraction` gives the dimensionless geometric view of an isotropic upper
+hemisphere for each triangle-mesh component, on the two-face convention used by
+Monteith. For each sky sector, ArchimedLight multiplies the visible horizontal
+projected area by `2 * sector.weight * sector.direction[3]`. It sums those areas
+and divides by the component's true one-sided mesh area. The explicit sun is
+excluded. Scene surfaces are opaque for this calculation and virtual sensors
+retain their non-blocking behavior. Shortwave forcing, scattering, material
+transmission and emitter power do not enter the calculation.
+
+The calculation uses the configured turtle directions and their raw solid-angle
+weights, without horizontal renormalization or clipping. An unobstructed planar
+leaf approaches 1 at any inclination as quadrature converges. A coarse turtle
+can deviate substantially. For example, a single zenith sector gives 2 for an
+unobstructed horizontal leaf.
+
+Set `LightOptions(include_sky_fraction=true)` to retain the values. YAML
+`component_variables.sky_fraction: true` and `opf_variables.sky_fraction: true`
+enable the same option. The PlantSimEngine adapter requests the field for its
+organ outputs. On the [GPU raster backend](gpu_backends.md), the device
+counts visible pixels during the sky projections and the host combines the
+reduced areas with the sector weights. Leaving the option disabled skips
+this calculation and its dedicated device buffer.
+
+If `write_component_values` needs the column and the result lacks it, the
+exporter reuses compatible cached visibility or reconstructs it from the
+geometry on the CPU. Enable the option before simulation to avoid a late
+projection. Voxel results do not provide this field.
 
 ## 2. Query Values By Scene Metadata
 
@@ -162,6 +188,33 @@ can materialize detailed or grouped results when DataFrames.jl is loaded.
 Summing per-component energy (`*_energy` or historical `*_q`) gives an energy
 total. Flux values are normalized independently by each component's area, so
 their direct sum generally is not a meaningful scene-scale flux.
+
+### Choose columns by organ type
+
+In the coffee scene, keep absorbed photon flux density on leaves and
+first-order incident PAR irradiance and light direction on metamers. Use
+the display names from `unique(step.node_metadata.type)` as the keys of a
+named tuple. All other components still participate in the light calculation.
+
+```@example outputs
+selection = (Leaf=(:aPPFD,), Metamer=(:Ri_PAR_0_f, :light_vector))
+tables = component_values(step; outputs=selection)
+(leaf=propertynames(tables.Leaf), metamer=propertynames(tables.Metamer))
+```
+
+Each table keeps its component identities and `radiative_mesh_area`.
+Leave `store_node_metadata=true` to select by type. For one row per botanical
+owner, pass `level=:source_owner` when each owner has a single component type.
+The tables retain components with positive radiative area. The scene CSV
+also preserves zero-area geometry, including 17 metamers in this example.
+
+Both CPU and GPU raster backends record directions only when requested during
+`run_light`. Here `light_vector_nodes=(:Metamer,)` selects the receivers.
+Each `light_vector` points toward the visible sun and sky in scene coordinates.
+It averages unit directions weighted by direct and diffuse sky PAR power,
+excluding scattering and artificial emitters. Its length approaches one for a
+single light source and is zero in darkness. Use `Ri_PAR_0_f` for irradiance
+in W m⁻². For model coupling, see [PlantSimEngine](plantsimengine.md).
 
 ### Voxel Individuals, Organs And Ground
 
@@ -358,6 +411,19 @@ isfile(component_path)
 
 `step_index_base=0` is available for compatibility with historical harness
 outputs.
+
+Pass the same `selection` to export the leaf and metamer rows from the
+single step above. The CSV keeps identity and geometry columns. A metric
+left out for one type has blank cells on its rows. The three vector columns
+are `light_vector_x`, `light_vector_y` and `light_vector_z`.
+
+```@example outputs
+mktempdir() do dir
+    path = joinpath(dir, "coffee.csv")
+    write_component_values(path, sim, step; outputs=selection)
+    readline(path)
+end
+```
 
 ### `scene_values.csv`
 

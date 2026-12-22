@@ -1,3 +1,41 @@
+@testitem "RasterGPU preserves projected areas of small translated facets" tags=[:fast, :raster_gpu] begin
+    # Use the represented Float32 coordinates in the independent reference.
+    # This separates loss in the determinant from input rounding.
+    x, y = 1.6f0, 1.4f0
+    u, v = 1.60001f0, 1.4001f0
+    expected = (Float64(u) - x) * (Float64(v) - y) / 2
+    area = ArchimedLight._rastergpu_triangle_area_xy
+    @test area(x, y, u, y, x, v) ≈ expected rtol=2eps(Float32)
+    @test area(x, y, x, v, u, y) ≈ expected rtol=2eps(Float32)
+end
+
+@testitem "Finite raster vertex staging reuses storage as the mesh grows" tags=[:fast, :raster_gpu, :finite_projection] setup=[HelperModule] begin
+    import KernelAbstractions
+    using StaticArrays: SVector
+    AL = ArchimedLight
+    function staging_bytes(n)
+        scene = HelperModule._synthetic_horizontal_scene(
+            fill((x0=0.0, x1=1.0, y0=0.0, y1=1.0, z=0.0), n))
+        options = AL.LightOptions(toricity=false, pixel_size=0.05, cache_pixel_table=false)
+        prepared = AL._prepare_interception_data(scene, HelperModule._default_synthetic_models(), options)
+        config = AL.RasterGPUBackendConfig(backend=KernelAbstractions.CPU(),
+            max_hits_per_pixel=8, tile_face_capacity=16)
+        data = AL._rastergpu_scene_data(prepared, config)
+        direction = SVector(0.0, 0.6, 0.8)
+        AL._rastergpu_direction_inputs!(data, direction, options)
+        vertices = prepared.geometry.projection_workspace.vertices
+        @test data.vertex_x_dev == Float32[v[1] for v in vertices]
+        @test data.vertex_y_dev == Float32[v[2] for v in vertices]
+        @test data.vertex_z_dev == Float32[v[3] for v in vertices]
+        return minimum(1:3) do _
+            @allocated AL._rastergpu_direction_inputs!(data, direction, options)
+        end
+    end
+    # Allow fixed runtime overhead, but no heap objects per vertex.
+    small = staging_bytes(1)
+    @test staging_bytes(1024) <= small + 16 * 1024
+end
+
 @testitem "Finite native raster reuses direction canvases without stale pixels" tags=[:fast, :synthetic, :raster_gpu, :finite_projection] setup=[HelperModule] begin
     import KernelAbstractions
     using StaticArrays: SVector
@@ -37,7 +75,8 @@
             capacities = (length(data.counts_dev), length(data.tile_counts_dev))
             active = data.active_plotbox.nx * data.active_plotbox.ny
             @test all(iszero, @view data.counts_dev[(active + 1):end])
-            @test all(!, @view data.overflow_dev[(active + 1):end])
+            @test iszero(only(data.overflow_dev))
+            @test iszero(only(data.tile_overflow_dev))
             @test isapprox(data.active_plotbox.pixel_area * data.projection_area_scale,
                 options.pixel_size^2; atol=1e-15)
         end
@@ -87,5 +126,85 @@ end
             @test hits ≈ [get(cpu_hits, id, 0.0) for id in geometry.node_ids] atol=1e-12 rtol=1e-12
             @test data.prepared === prepared
         end
+    end
+end
+
+@testitem "RasterGPU triangle steps share the geometric longwave sky view" tags=[:fast, :raster_gpu, :sky_fraction] setup=[HelperModule] begin
+    import KernelAbstractions
+    AL = ArchimedLight
+    scene = HelperModule._synthetic_quad_scene([
+        (p1=(0.0, 0.0, 0.0), p2=(0.5, 0.0, sqrt(3) / 2),
+         p3=(0.5, 1.0, sqrt(3) / 2), p4=(0.0, 1.0, 0.0)),
+    ])
+    models = HelperModule._default_synthetic_models()
+    sky = AL.SkyState(180.0, 60.0, 100.0, 50.0, 0.5, 0.5)
+    gpu = AL.RasterGPUBackend(backend=KernelAbstractions.CPU())
+    for toricity in (false, true)
+        scene.scene_xy_bounds = (-3.0, -3.0, 4.0, 4.0)
+        options = AL.LightOptions(; toricity, pixel_size=0.05, scattering=false,
+            turtle_sectors=17, include_sky_fraction=true)
+        cpu_sim = AL.LightSimulation(scene, models; options)
+        gpu_sim = AL.LightSimulation(scene, models; options, interception_backend=gpu)
+        cpu_step = AL.run_light(cpu_sim, sky; step_duration_seconds=1.0)
+        gpu_step = AL.run_light(gpu_sim, sky; step_duration_seconds=1.0)
+        @test gpu_sim.cache.resolved_interception_backend === gpu
+        # Metal and the portable KA backend use a Float32 mesh-area correction.
+        @test keys(gpu_step.sky_fraction) == keys(cpu_step.sky_fraction)
+        for (id, value) in cpu_step.sky_fraction
+            @test gpu_step.sky_fraction[id] ≈ value atol=2e-6 rtol=2e-6
+        end
+        @test gpu_sim.cache.rastergpu_data.sky_area_dev !== nothing
+    end
+end
+
+@testitem "Raster device selection is explicit and observable" tags=[:fast, :raster_gpu] begin
+    import KernelAbstractions
+    AL = ArchimedLight
+    cfg = joinpath(@__DIR__, "fast_fixtures", "simpleplant_16_notoric", "input", "config.yml")
+    options, scene, meteo, models = AL.read_config(cfg)
+    options = AL.LightOptions(options; scattering=false, include_sky_fraction=false,
+        toricity=false, cache_radiation=false, cache_pixel_table=false)
+    @test !AL._auto_gpu_candidate(59_999, options)
+    @test AL._auto_gpu_candidate(60_000, options)
+    @test !AL._auto_finite_device(KernelAbstractions.CPU())
+    points = [(0., 0., 0.), (0.6, 0.8, 0.)]
+    fits(pitch, budget) = AL._auto_finite_fits(points, 60_000, pitch, budget)
+    @test fits(0.002, 2^31)
+    @test !fits(0.002, nothing)
+    @test !fits(0.002, 1024)
+    @test !fits(0.0015, 2^33)
+    @test !fits(0.0001, 2^33)
+    @test !fits(1.0, 2^33)
+    @test !fits(NaN, 2^33)
+    toric = AL.LightOptions(options; toricity=true)
+    @test !AL._auto_gpu_candidate(99_999, toric)
+    @test AL._auto_gpu_candidate(100_000, toric)
+    for o in (toric, options)
+        @test !AL._auto_gpu_candidate(120_000, AL.LightOptions(o; scattering=true))
+        @test !AL._auto_gpu_candidate(120_000, AL.LightOptions(o; cache_pixel_table=true))
+        debug = (node_id=1, x=1, y=1)
+        @test !AL._auto_gpu_candidate(120_000, AL.LightOptions(o; debug_drop_leading_hit=debug))
+    end
+    @test AL._auto_gpu_candidate(118_848, toric)
+    @test !AL._auto_gpu_candidate(118_848, AL.LightOptions(toric; scattering=true))
+    for backend in (:raster_cpu, :auto, :ka_cpu)
+        sim = AL.LightSimulation(scene, models; options, interception_backend=backend)
+        @test AL.cache_summary(sim).resolved_backend === nothing
+        result = AL.run_light(sim, first(meteo))
+        summary = AL.cache_summary(sim)
+        @test summary.requested_backend === backend
+        @test result.sky_fraction === nothing
+        if backend === :ka_cpu
+            @test summary.resolved_backend isa AL.RasterGPUBackend
+            @test summary.device isa KernelAbstractions.CPU
+            @test sim.cache.rastergpu_data.sky_area_dev === nothing
+        else
+            @test summary.resolved_backend isa AL.RasterCPUBackend
+            @test summary.device === nothing
+        end
+    end
+    if AL._available_raster_device() === nothing
+        @test_throws ArgumentError AL.RasterGPUBackend()
+        @test_throws ArgumentError AL._resolve_interception_backend(:raster_gpu)
     end
 end

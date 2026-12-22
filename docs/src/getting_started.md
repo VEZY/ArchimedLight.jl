@@ -58,6 +58,10 @@ The result is a `LightStepResult`. The most useful field at first is `step.budge
 - stage: `initial` for first-order only, `total` for first-order plus scattering
 - waveband: `par`, `nir`, and any extra shortwave bands present in the meteo file
 
+To compare overcast and uniform skies on this coffee scene, see
+[Choosing a diffuse sky model](@ref). The example uses the optional
+SkyDomes extension and compares PAR by direction.
+
 ## Attach Results Back Onto The Scene
 
 `ArchimedLight.jl` keeps the simulation results in the `LightStepResult` by default. If you want an inspectable scene, attach selected outputs back onto the MTG:

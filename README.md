@@ -87,6 +87,12 @@ step = run_light(sim, first(meteo))
 series = run_light(sim, meteo)
 ```
 
+To change the distribution of diffuse light, install SkyDomes 1.1, run
+`import SkyDomes` and pass `sky_model=SkyDomes.StandardSky()` to
+`read_simulation` or `LightSimulation`. Keep PAR and NIR irradiances in
+**W m⁻²**. The [sky model guide](https://VEZY.github.io/ArchimedLight.jl/dev/api.html#Choosing-a-diffuse-sky-model)
+explains the choices. The default model works without SkyDomes.
+
 !!! note
     You can find these files in the `example_2` folder of the repository. The `config.yml` file is a convenient entrypoint for file-driven workflows. It points to the scene, models, and meteo files, and it can also contain optional light options.
 

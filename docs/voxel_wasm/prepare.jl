@@ -197,16 +197,19 @@ function provenance()
     git_command(args...) = readchomp(pipeline(Cmd(["git", "-C", ROOT, args...]);
         stdin=devnull, stderr=devnull))
     status = git_command("status", "--porcelain", "--untracked-files=normal")
+    # The compiler can be first on LOAD_PATH in a managed Julia session
+    # whose active project belongs to the host application.
+    compiler = Pkg.Types.EnvCache(joinpath(ROOT, "docs", "live_wheat", "Project.toml"))
     dependencies = Dict(string(uuid) => Dict("name" => info.name,
         "version" => info.version === nothing ? nothing : string(info.version),
         "source" => info.source, "tree_hash" => info.tree_hash === nothing ? nothing : string(info.tree_hash))
-        for (uuid, info) in Pkg.dependencies())
+        for (uuid, info) in Pkg.dependencies(compiler))
     return Dict("git_base_revision" => git_command("rev-parse", "HEAD"),
         "git_dirty" => !isempty(status), "git_worktree_status" => status,
         "tree_identity" => "Exact source/environment hashes below; base revision is not the dirty tree.",
         "source_sha256" => Dict(name => bytes2hex(sha256(read(joinpath(ROOT, name)))) for name in source_files),
         "environment_sha256" => Dict(name => bytes2hex(sha256(read(joinpath(ROOT, name)))) for name in environment_files),
-        "resolved_active_project_dependencies" => dependencies,
+        "resolved_compiler_project_dependencies" => dependencies,
         "loaded_dependencies" => Dict(string(nameof(package)) =>
             Dict("version" => string(pkgversion(package)), "source" => pathof(package))
             for package in (ArchimedLight, BenchmarkTools, JSON, ArchimedLight.PlantMeteo)))

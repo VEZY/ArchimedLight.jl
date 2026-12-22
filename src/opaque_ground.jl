@@ -143,3 +143,124 @@ function _opaque_ground_topology(scene, models, prepared, turtle, options,
     counts, hits = _opaque_ground_pair_counts(prepared, models, turtle, options, context)
     _build_scattering_topology_cache(scene, models, prepared, counts, hits)
 end
+
+# For RasterGPU the face-to-node map assigns opaque triangles consecutive
+# tokens after the ordinary component indices. Keep per-facet area correction
+# and a world-space normal until each pixel's sorted hits have been reduced.
+struct _RasterGPUFacet
+    parent::Int32
+    ground_index::Int32
+    x::Float32
+    y::Float32
+    z::Float32
+end
+
+function _rastergpu_ground_facets(prepared, face2node_index)
+    models = prepared.node_interception_by_index
+    any(_is_opaque_interception, models) || return nothing
+    geometry = prepared.geometry
+    n_nodes = length(geometry.node_ids)
+    n_nodes <= 0x3fffffff || error("Too many components for opaque RasterGPU hit indices")
+    ground_nodes = findall(_is_opaque_interception, models)
+    ground_indices = Dict(index => i for (i, index) in enumerate(ground_nodes))
+    facets = _RasterGPUFacet[]
+    for (i, face) in enumerate(geometry.faces)
+        parent = geometry.face2node_index[i]
+        _is_opaque_interception(models[parent]) || continue
+        normal, _ = _triangle_geometry(geometry.vertices, face)
+        push!(facets, _RasterGPUFacet(parent, ground_indices[parent], normal...))
+        face2node_index[i] = Int32(n_nodes + length(facets))
+    end
+    return (; facets, ground_nodes)
+end
+
+function _rastergpu_ground_data(backend, ground, shared)
+    ground === nothing && return nothing
+    facets = _rastergpu_allocate(backend, _RasterGPUFacet, length(ground.facets))
+    KernelAbstractions.copyto!(backend, facets, ground.facets)
+    # First-order hit counts include shared triangle edges. Only scattering
+    # normalisation subtracts these duplicates, once per ground component.
+    n = length(ground.ground_nodes)
+    duplicates = _rastergpu_allocate(backend, Int32, n; unified=shared)
+    return (; facets, ground.ground_nodes, duplicates, duplicates_host=zeros(Int32, n))
+end
+
+@inline function _rastergpu_parent(facets, token, n_nodes)
+    facets === nothing && return token
+    return token <= n_nodes ? token : Int(@inbounds facets[token - n_nodes].parent)
+end
+
+# The sky view is a geometric quantity, so it uses the original component
+# area ratio, independent of which sides receive first-order illumination.
+KernelAbstractions.@kernel function _rastergpu_ground_sky_ratios!(mesh, pixels, facets, n_nodes)
+    i = @index(Global, Linear)
+    @inbounds begin
+        parent = Int(facets[i].parent)
+        @atomic :monotonic mesh[parent] += mesh[n_nodes + i]
+        @atomic :monotonic pixels[parent] += pixels[n_nodes + i]
+    end
+end
+
+# After first order, two high bits in each stack entry identify the facet's
+# outward hemisphere. Ordinary components have no bits set. A tangential hit
+# blocks both directions. No additional per-pixel allocation or transfer.
+const _GROUND_NORMAL_TOL2 = Float32(128eps(Float64))
+const _GROUND_FRONT = UInt32(0x40000000)
+const _GROUND_BACK  = UInt32(0x80000000)
+const _GROUND_SIDES = _GROUND_FRONT | _GROUND_BACK
+
+@inline function _rastergpu_ground_side(facet, direction)
+    d = facet.x * direction[1] + facet.y * direction[2] + facet.z * direction[3]
+    return d > 0.0f0 ? _GROUND_FRONT : d < 0.0f0 ? _GROUND_BACK : _GROUND_SIDES
+end
+
+@inline _rastergpu_hit_node(token, ::Val{false}) = Int(token)
+@inline _rastergpu_hit_node(token, ::Val{true}) = Int(token & ~_GROUND_SIDES)
+
+@inline function _rastergpu_ground_duplicate(a, b, h1, h2)
+    a.parent == b.parent || return false
+    abs(h1 - h2) <= 16.0f0 * eps(Float32) * max(abs(h1), abs(h2), 1.0f0) || return false
+    # Unit normals: |a-b|^2 = 2(1-dot(a,b)). Avoid subtracting two
+    # nearly equal Float32 values in the CPU coplanarity criterion.
+    x, y, z = a.x - b.x, a.y - b.y, a.z - b.z
+    return x*x + y*y + z*z < _GROUND_NORMAL_TOL2
+end
+
+@inline function _rastergpu_ground_stack!(nodes, heights, facets, duplicates,
+                                         direction, base, n_hits, n_nodes)
+    kept = 0
+    prev = 0
+    @inbounds for h in 1:n_hits
+        idx = base + h
+        token = Int(nodes[idx])
+        height = heights[idx]
+        hit = nodes[idx]
+        if token > n_nodes
+            facet = facets[token - n_nodes]
+            if prev > n_nodes &&
+               _rastergpu_ground_duplicate(facet, facets[prev - n_nodes], height, heights[base + kept])
+                @atomic :monotonic duplicates[Int(facet.ground_index)] += Int32(1)
+                continue
+            end
+            hit = UInt32(facet.parent) | _rastergpu_ground_side(facet, direction)
+        end
+        prev = token
+        kept += 1
+        nodes[base + kept] = hit
+        heights[base + kept] = height
+    end
+    return Int32(kept)
+end
+
+@inline function _rastergpu_accept_link(to, from, to_hit, from_hit, above, pavement, ground)
+    if ground isa Val{true}
+        to_side, from_side = to_hit & _GROUND_SIDES, from_hit & _GROUND_SIDES
+        if !iszero(to_side) || !iszero(from_side)
+            # If the receiver is above the source, the ray travels in
+            # +direction. The receiver must face back towards the source.
+            return (iszero(from_side) || from_side == (above ? _GROUND_FRONT : _GROUND_BACK)) &&
+                   (iszero(to_side) || to_side == (above ? _GROUND_BACK : _GROUND_FRONT))
+        end
+    end
+    return @inbounds !(pavement[to] && pavement[from])
+end

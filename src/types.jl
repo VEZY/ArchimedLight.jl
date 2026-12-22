@@ -12,8 +12,28 @@ Reference interception backend based on CPU raster projection.
 """
 struct RasterCPUBackend <: InterceptionBackend end
 
+# Loading ArchimedLight alone never initializes a vendor runtime.
+function _available_raster_device()
+    for extension in (:ArchimedLightMetalExt, :ArchimedLightCUDAExt)
+        ext = Base.get_extension(@__MODULE__, extension)
+        ext === nothing && continue
+        dev = ext.raster_device()
+        dev === nothing && continue
+        KernelAbstractions.supports_atomics(dev) && return dev
+    end
+    return nothing
+end
+
+function _required_raster_device()
+    device = _available_raster_device()
+    device === nothing && throw(ArgumentError(
+        "No functional GPU with atomic support. Load Metal or CUDA, pass a " *
+        "KernelAbstractions backend explicitly, or use :ka_cpu for portable validation."))
+    return device
+end
+
 """
-    RasterGPUBackendConfig(; backend=KernelAbstractions.CPU(), workgroupsize=nothing,
+    RasterGPUBackendConfig(; backend, workgroupsize=nothing,
         max_hits_per_pixel=32, tile_size=1, tile_face_capacity=32,
         top_hit_tile_size=1, top_hit_tile_face_capacity=nothing,
         edge_accumulation=:auto, dense_edge_limit_bytes=512 * 1024^2,
@@ -22,6 +42,8 @@ struct RasterCPUBackend <: InterceptionBackend end
 Configuration for the native KernelAbstractions raster backend. The `backend`
 field is a KernelAbstractions backend; GPU packages are loaded by callers. The
 same device kernels are used for CPU-backed validation and GPU execution.
+If omitted, the device is selected from loaded Metal or CUDA extensions.
+Use an explicit KernelAbstractions.CPU() to exercise GPU kernels on a CPU.
 """
 struct RasterGPUBackendConfig{B}
     backend::B
@@ -73,7 +95,7 @@ struct RasterGPUBackendConfig{B}
 end
 
 function RasterGPUBackendConfig(;
-    backend=KernelAbstractions.CPU(),
+    backend=_required_raster_device(),
     workgroupsize::Union{Nothing,Integer}=nothing,
     max_hits_per_pixel::Integer=32,
     tile_size::Integer=1,
@@ -811,7 +833,8 @@ Fields:
   has no NIR [`OpticalProperties`](@ref).
 - `cache_radiation`: reuse directional responses across series steps when
   possible.
-- `include_sky_fraction`: store the per-node `sky_fraction` map in each
+- `include_sky_fraction`: store the per-node isotropic upper-hemisphere longwave
+  sky-view factor in the `sky_fraction` map of each
   [`LightStepResult`](@ref). Leave `false` unless downstream code needs it.
   [`ArchimedLightModel`](@ref) enables this automatically for its organ outputs.
   When options are read from a config file, this is enabled by requesting
@@ -1792,6 +1815,8 @@ LightBudget(
     Dict{String,Dict{Int,Float64}}(),
 )
 
+const _LightVector = StaticArrays.SVector{3,Float64}
+
 """
     LightStepResult
 
@@ -1806,6 +1831,13 @@ Historical unattributed scenes keep this field as `nothing`. By default results
 also retain the broader
 [`LightNodeMetadata`](@ref) snapshot used by scene-aware queries across dynamic
 scene updates.
+
+With `light_vector_nodes`, `light_vector[id]` points from the receiver
+towards the visible sky and sun in scene coordinates. It is the mean of
+unit directions weighted by their incident PAR powers. Its norm is at most
+one, with zero returned in darkness. `directional_par_power[id]` retains
+the corresponding weight in W for combining mesh components. Both maps
+are `nothing` by default. Scattered light and local emitters are excluded.
 """
 struct LightStepResult
     sky::SkyState
@@ -1819,7 +1851,11 @@ struct LightStepResult
     render_geometry::Union{Nothing,LightRenderGeometry}
     node_metadata::Union{Nothing,LightNodeMetadata}
     component_metadata::Union{Nothing,LightComponentMetadata}
+    light_vector::Union{Nothing,Dict{Int,_LightVector}}
+    directional_par_power::Union{Nothing,Dict{Int,Float64}}
 end
+
+LightStepResult(args::Vararg{Any,11}) = LightStepResult(args..., nothing, nothing)
 
 LightStepResult(
     sky::SkyState,

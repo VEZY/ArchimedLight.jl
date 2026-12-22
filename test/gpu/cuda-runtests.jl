@@ -4,12 +4,22 @@ using CUDA
 using KernelAbstractions
 using Test
 
+include("light-vector.jl")
+include("opaque.jl")
+include("radiation-cache.jl")
+include("compact-edges.jl")
+
 CUDA.functional(true) || error("CUDA validation requires a functional NVIDIA GPU.")
 CUDA.allowscalar(false)
 device = KernelAbstractions.get_backend(CUDA.zeros(Float32, 1))
 
 @testset "Complete CUDA light steps" begin
     @test !(device isa KernelAbstractions.CPU)
+    @test ArchimedLight.RasterGPUBackend().config.backend == device
+    test_raster_light_vectors(device)
+    test_opaque_gpu(device)
+    test_radiation_cache_gpu(device)
+    test_compact_edges(device)
     for toricity in (false, true)
         @testset "toricity=$toricity" begin
             fixture = toricity ? "simpleplant_16_toric" : "simpleplant_16_notoric"

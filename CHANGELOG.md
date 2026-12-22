@@ -1,14 +1,71 @@
 # Changelog
 
-## Unreleased
+## v0.4.0
 
 ### Added
 
-- Run a light step from a sky that is already discretized into a turtle and its
-  directional fluxes with `run_light(sim, turtle, fluxes; step_duration_seconds)`,
-  so that sky models other than `compute_sky` can use the simulation's
-  radiation cache. With the turtle and fluxes that `run_light(sim, sky)` builds
-  itself, both give the same light budget.
+- Choose a diffuse sky model from SkyDomes with the optional `sky_model`
+  keyword on `LightSimulation` or `read_simulation`. Weather and `SkyState`
+  inputs keep the same direct radiation, band totals and time integration.
+- Select metrics by organ type for component tables and CSV exports. In
+  PlantSimEngine, route different sets of variables to different organs
+  using an explicit `ArchimedLightModel` output schema and `OutputTo`.
+- Request `light_vector` on selected receivers in CPU and GPU raster simulations.
+  The vector averages visible sun and sky directions weighted by incident
+  PAR power. Existing simulations skip this calculation by default.
+- Run one-sided `opaque` terrain and optional `sky_fraction` visibility on
+  RasterGPU. The device checks each slope before aggregating by soil patch.
+- Select a raster backend with `interception_backend=:auto` and inspect
+  `requested_backend`, `resolved_backend` and `device` with `cache_summary(sim)`.
+  On Metal, automatic selection also considers finite meshes starting at
+  60,000 faces, subject to a projected grid and memory check. The CPU
+  remains the default. Reuse coordinate buffers for each finite projection
+  and skip the redundant upload of world coordinates.
+
+### Changed
+
+- `sky_fraction` represents isotropic longwave visibility of the upper
+  hemisphere. It uses solid-angle weights and opaque occlusion, including
+  at night. Recompute saved sky factors before comparing results across
+  versions. Use `light_vector` for the direction of transmitted sky PAR.
+- Supply durations or explicit interval bounds for irregular weather
+  series. A regular, strictly increasing series of DateTime values still
+  supports automatic duration inference.
+- Light simulations refresh prepared geometry when the scene's face map
+  is replaced. After editing a tree in place, rebuild the geometry and call
+  `update_scene!` before simulating again.
+- **Migration for CPU validation.** Replace `:raster_gpu` with `:ka_cpu`
+  or pass `backend=KernelAbstractions.CPU()` explicitly. The `:raster_gpu`
+  selector and GPU constructors without an explicit device now require a
+  loaded, functional Metal or CUDA backend with atomic support. The default
+  simulation still uses `:raster_cpu`.
+- RasterGPU shares first-order projections across bands and scattering,
+  and can reduce lamp contacts and scattering counts before transfer.
+  With `cache_radiation=true`, the host reuses reduced sky responses from
+  GPU projections and replaces only the solar response when the sun moves.
+  Projection kernels share a parameter block to stay within Metal's argument
+  limit on the top-hit path.
+- Count visible pixels before applying the area correction on the GPU.
+  Large illuminated surfaces retain their incident power at fine resolutions.
+  First-order runs without scattering skip the transfer graph buffers.
+
+### Fixed
+
+- Respect `java_logged_turtle_dirs` in YAML configurations. SkyDomes rejects
+  the legacy Java directions whether configured in Julia or YAML.
+- Match the CPU pixel boundaries in the CUDA rasterizer. Round the
+  projected displacement and the edge interpolation before adding their
+  offsets. This keeps hit counts consistent at pixel boundaries.
+- Break equal-depth ties in the original face order on the GPU, including
+  meshes that interleave faces from different components. Count sky pixels
+  as integers before scaling to retain contributions beyond 2^24 hits.
+
+### Dependencies
+
+- Support SkyDomes 1.1 as an optional dependency for diffuse sky models.
+- Add optional extensions for Metal 1.10.3 or later in the 1.x series and
+  CUDA 5 or 6. CPU simulations require neither vendor package.
+- Support PlantGeom 0.21 alongside 0.20. Tests and documentation use the 0.21 series.
 
 ## v0.3.0
 

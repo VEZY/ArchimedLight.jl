@@ -184,6 +184,16 @@ The `:end` and `:center` cases require a positive `duration` or
 `step_duration`. Intervals crossing midnight retain their duration and use the
 appropriate calendar date internally.
 
+When a table supplies only `DateTime` stamps for timing, ArchimedLight infers
+one common duration from at least two strictly increasing, evenly spaced
+stamps. For irregular observations, supply a duration for every row or
+explicit interval bounds. For example, contiguous measurements starting at
+08:00, 08:30 and 09:30 and ending at 10:30 need
+`duration = [1800.0, 3600.0, 3600.0]` in seconds. Shorter explicit durations
+can represent gaps. The last timestamp alone cannot establish the final end.
+These rules also apply when reading a weather CSV. A table already constructed
+with a duration column supplies explicit intervals to ArchimedLight.
+
 For example, Open-Meteo labels its hourly radiation with the **end** of the
 averaging interval: radiation timestamped 19:00 represents 18:00–19:00.
 Its other variables, such as air temperature, can describe the instantaneous
@@ -326,7 +336,15 @@ state is known well enough to reconstruct a plausible sky.
 
 ## `RI_PAR_f` And `RI_NIR_f`
 
-These are the most direct way to prescribe the main ARCHIMED wavebands.
+Supply horizontal irradiance in **W m⁻²** for each band. The same convention
+applies to `SkyState` and to irradiances used with a SkyDomes model.
+
+!!! warning "Check what your PAR sensor measures"
+    If the sensor reports photosynthetic photon flux density (PPFD) in
+    µmol photons m⁻² s⁻¹, convert it to W m⁻² using a conversion appropriate
+    for the light spectrum before filling `Ri_PAR_f`. A value of `350` in
+    this field always means 350 W m⁻². Range checks cannot detect a unit
+    mix-up reliably.
 
 ### From Files
 

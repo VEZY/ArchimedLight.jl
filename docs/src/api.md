@@ -79,6 +79,81 @@ end
 update_scene!(sim, new_scene)
 ```
 
+## Choosing a diffuse sky model
+
+In a project with ArchimedLight 0.4 or later, press `]` at the Julia prompt and run
+`add SkyDomes` to install SkyDomes 1.1 or later. Loading both packages
+activates the extension. Omit `sky_model` to use the built-in ARCHIMED
+model without installing SkyDomes.
+
+Start with an overcast sky (`StandardSky`) on the bundled coffee scene.
+Use 1 cm pixels for the first weather step. Set `all_in_turtle=false` to
+keep the direct beam separate from the 46 diffuse sky sectors.
+
+!!! warning "Supply horizontal irradiance in W m⁻²"
+    ArchimedLight reads PAR and NIR irradiances in **W m⁻²** from weather
+    data or a `SkyState`. The SkyDomes model supplies dimensionless weights
+    for diffuse radiation. If your PAR sensor reports photon flux density
+    (PPFD) in µmol photons m⁻² s⁻¹, convert it to W m⁻² before simulation.
+
+```julia
+using ArchimedLight
+import SkyDomes
+
+config = joinpath(pkgdir(ArchimedLight), "example_2", "config.yml")
+sim, meteo = read_simulation(config; sky_model=SkyDomes.StandardSky())
+update_options!(sim, LightOptions(sim.options; pixel_size=0.01, all_in_turtle=false))
+step = run_light(sim, first(meteo))
+sum(step.fluxes.par)  # horizontal PAR in W m⁻²
+```
+
+Now reuse the same scene, optical models and options with a uniform sky.
+Compare the total horizontal PAR with the contribution from the sky sector
+nearest the zenith, where the vertical component of the direction is largest.
+
+```julia
+uniform_sim = LightSimulation(sim.scene, sim.models;
+    options=sim.options, sky_model=SkyDomes.UniformSky())
+uniform = run_light(uniform_sim, first(meteo))
+
+sectors = step.turtle.sectors
+sky = findall(s -> s.source == :sky, sectors)
+zenith = argmax(i -> sectors[i].direction[3], sky)
+par_summary(result) = (
+    total=sum(result.fluxes.par),
+    near_zenith=result.fluxes.par[zenith],
+)
+(standard=par_summary(step), uniform=par_summary(uniform))
+```
+
+Both skies give about **463.14 W m⁻²** of horizontal PAR, including the
+direct beam. The zenith sector contributes **6.92 W m⁻²** with `StandardSky`
+and **5.45 W m⁻²** with `UniformSky`. The overcast sky sends more diffuse
+light from overhead while conserving the total supplied by the weather step.
+
+| Choice from SkyDomes | Distribution of diffuse radiation |
+|---|---|
+| `UniformSky()` | Constant radiance. Horizontal irradiance decreases towards the horizon. |
+| `StandardSky()` | Overcast sky, brighter towards the zenith. |
+| `CIE(type=12, θₛ=35.0, Φₛ=80.0)` | A fixed CIE distribution with the specified solar zenith and azimuth in degrees. |
+| `ArchimedSky` | Follows the sun and diffuse fraction at every weather substep or supplied `SkyState`. |
+
+As in SkyDomes, an **instance** keeps its parameters. In particular,
+`ArchimedSky()` fixes the diffuse fraction used to shape the sky at 1.
+Use the **type** `ArchimedSky` for a changing sky. The direct beam always
+follows the sun supplied by ArchimedLight.
+
+For weather and `SkyState`, the chosen model distributes the diffuse part of each band.
+ArchimedLight still determines the direct and diffuse totals, solar path,
+scene rotation and time integration. Fixed distributions are computed
+once and refreshed by `update_options!`. The model applies to weather and
+`SkyState` inputs for triangle scenes. The supported turtle sizes are 1, 6,
+16, 46, 136 and 406, with `java_logged_turtle_dirs=false`.
+
+Use `sky_model` to select the distribution. Supply the actual irradiances
+as weather data or a `SkyState`. The simulation reuses fixed sky responses
+as the sun moves when `cache_radiation=true` and the responses fit in memory.
+
 ## Input Loading
 
 Use these when your workflow starts from files or existing tables. The names in
@@ -316,84 +391,48 @@ cache budget.
 
 ## Backend Selection
 
-The default backend is the CPU raster path:
+Triangle simulations default to `interception_backend=:raster_cpu`. Load
+Metal or CUDA to request a GPU. The following example assumes a scene,
+models, options and a weather row.
 
 ```julia
-step = run_light_step(scene, models, row, options; interception_backend=:raster_cpu)
+import CUDA
+
+sim = LightSimulation(scene, models; options, interception_backend=:raster_gpu)
+step = run_light(sim, row)
+info = cache_summary(sim)
+@show info.requested_backend info.resolved_backend info.device
 ```
 
-The native KernelAbstractions raster backend keeps the same public pipeline while
-running projection, visibility-stack, area-reduction, and scattering-topology
-kernels on the selected device:
+- `:raster_gpu` and `RasterGPUBackend()` require a functional GPU with
+  atomic support from a loaded Metal or CUDA extension.
+- `:ka_cpu` runs the same KernelAbstractions kernels on the CPU. Use it
+  for portable validation if you previously relied on `:raster_gpu` for this.
+- `:auto` chooses between the CPU reference and a GPU during preparation.
+  The current heuristic considers large periodic scenes without scattering.
 
-```julia
-using CUDA
-using KernelAbstractions
+Use `RasterGPUBackend(max_hits_per_pixel=128, tile_face_capacity=128)`
+to raise the default capacities of 32 hits per pixel and 32 faces per tile.
+Pass `backend=KernelAbstractions.get_backend(array)` to specify the device.
+Scattering follows GPU interception by default. To run scattering on the
+CPU, pass `scattering_backend=RaycastScatteringBackend()`.
 
-dev = KernelAbstractions.get_backend(CUDA.CuArray(zeros(Float32, 1)))
-ib = RasterGPUBackend(
-    backend=dev,
-    max_hits_per_pixel=128,
-    tile_size=1,
-    tile_face_capacity=128,
-    edge_accumulation=:auto,
-)
-sb = RasterGPUScatteringBackend(ib)
-
-step = run_light_step(
-    scene,
-    models,
-    row,
-    options;
-    interception_backend=ib,
-    scattering_backend=sb,
-)
-```
-
-GPU packages are intentionally not hard dependencies of ArchimedLight. Load
-Metal, CUDA, oneAPI, or AMDGPU in the calling environment and pass the
-corresponding KernelAbstractions backend. The symbol `:raster_gpu` selects the
-same implementation with the KernelAbstractions CPU backend and is useful for
-portable validation.
-
-Full-stack projections keep up to `max_hits_per_pixel=32` hits per projected
-pixel by default. Dense scenes can raise that value explicitly, with
-proportionally larger device buffers. `edge_accumulation=:auto` selects dense
-atomics when the backend supports them and the dense edge matrix fits; otherwise
-it uses counted sparse keys with host reduction.
-
-### Optional Metal validation
-
-Metal.jl remains outside the main package dependencies. The dedicated GPU test
-environment requires Metal 1.10.3 or newer, the first registered release with
-the atomic support needed by the RasterGPU kernels:
-
-```sh
-julia --project=test/gpu -e 'using Pkg; Pkg.instantiate()'
-ARCHIMEDLIGHT_TEST_METAL=required julia --project=test/gpu test/gpu/runtests.jl
-```
-
-The RasterGPU atomic kernels use `:monotonic` ordering. They need working
-Metal/KernelAbstractions atomics, but do not require acquire/release semantics.
-Metal.jl reports that capability only when the active toolchain provides MSL 4.1
-or newer; installing Metal.jl 1.10.3 does not by itself upgrade the system
-toolchain. The focused suite verifies atomic availability and compares
-first-order and scattering results against the CPU raster reference.
-
-Use `ARCHIMEDLIGHT_TEST_METAL=1` to skip gracefully when Metal is unavailable,
-or `required` to make missing hardware, drivers, or packages fail the run.
+Both raster backends support `opaque` ground, the optional `sky_fraction`
+and `light_vector` outputs, and reuse of fixed sky sectors with
+`cache_radiation=true`. The GPU computes visibility, while the host retains
+reduced directional responses and integrates the light budget.
 
 !!! warning
     `RasterGPUBackend` is experimental. Validate new devices and large scenes
-    against `RasterCPUBackend`, and size `max_hits_per_pixel`, `tile_size`, and
-    `tile_face_capacity` for the target geometry.
+    against `RasterCPUBackend`. See [GPU Backends And Benchmarks](gpu_backends.md)
+    for device requirements, selection rules, memory limits and hardware tests.
 
 ## Advanced Light Pipeline
 
 The explicit stage API is available as qualified, advanced API for debugging,
 research, and parity workflows. These calls may return stage containers such as
 `ArchimedLight.TurtleGrid` or `ArchimedLight.FirstOrderResult`, which are not
-exported in `0.1.x`. This block is schematic because it assumes all previous
+exported. This block is schematic because it assumes all previous
 stage inputs have already been prepared:
 
 ```julia
@@ -405,7 +444,6 @@ ArchimedLight.compute_scattering(scene, models, turtle, first, options)
 ArchimedLight.integrate_light(scene, models, first, scattering, options; meteo_row=row)
 ```
 
-These functions and stage containers are intentionally not exported in `0.1.x`.
 Prefer `run_light` for application code unless you need to inspect or replace
 individual pipeline stages.
 
@@ -429,23 +467,7 @@ series = run_light(sim, skies; step_duration_seconds=[900.0, 1800.0, 900.0])
 The result order matches `skies`, and the prepared scene and radiation cache
 are reused throughout the series.
 
-A sky can also be given already discretized: a `TurtleGrid` of directions and
-the `DirectionalFluxes` of each direction. This is how a sky model other than
-`compute_sky` enters a simulation while still using its radiation cache. The
-turtle follows the layout of `ArchimedLight.build_turtle`: sector `i` has id
-`i`, the `:sky` sectors' weights are solid-angle shares adding up to 1, and an
-optional `:sun` sector comes last. Fluxes are irradiance on a horizontal plane
-in `W m^-2`. This block is schematic and builds the inputs from a sky state,
-which gives the same result as `run_light(sim, sky; ...)`:
-
-```julia
-turtle = ArchimedLight.build_turtle(options, sky)
-fluxes = ArchimedLight.compute_directional_fluxes(sky, turtle, options)
-step = run_light(sim, turtle, fluxes; step_duration_seconds=1800.0)
-```
-
-Steps that keep the same sky sectors reuse their cached responses; only the sun
-sector is recomputed when it moves.
+### Low-level cache functions
 
 The low-level cache functions are still available for advanced work, but their
 cache object layout is internal. This block is schematic and uses placeholders:
@@ -670,20 +692,19 @@ displayed ray paths. Plotting defaults to `LightOptions(toricity=false)`.
 
 ## Backend Types
 
-The current public backend selectors are:
-
-This block lists schematic constructor calls:
+The exported concrete selectors control interception and scattering.
+The GPU constructors below assume that a suitable device is available.
 
 ```julia
 RasterCPUBackend()
 RaycastScatteringBackend()
+gpu = RasterGPUBackend()
+RasterGPUScatteringBackend(gpu)
 VoxelCPUBackend(; rays_per_voxel=1000, g=0.5, traversal=:dda)
 ```
 
-They can be passed explicitly to the pipeline helpers when you want to control
-the implementation used for interception or scattering. Only the concrete
-selectors are exported in `0.1.x`; the backend supertypes are internal, and
-defining new backend subtypes is not yet a supported extension interface.
+The backend supertypes are internal. Defining new backend subtypes is not
+yet a supported extension interface.
 
 ## Recommended Starting Points
 

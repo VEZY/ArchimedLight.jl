@@ -290,7 +290,7 @@ This is worthwhile when many time steps are simulated on the same scene.
 
 `cache_radiation` exists because, for a fixed scene and a fixed directional discretization, the expensive part of the first-order computation is often the directional response itself rather than the meteo-dependent weighting of those responses. In a time series, many rows may reuse the same turtle structure and the same geometric projections, so it is wasteful to rebuild them every time.
 
-When this option is enabled, `run_light(sim, meteo)` and repeated `run_light(sim, row)` calls reuse unit directional responses across meteo rows. In the raster CPU path, that cache stores the first-order response and, when scattering is enabled, the scattered added-light response as well. The time-step results are then reconstructed by weighting those cached unit responses with the true directional fluxes of each row.
+When this option is enabled, `run_light(sim, meteo)` and repeated `run_light(sim, row)` calls reuse unit directional responses across meteo rows. On both raster backends, that cache stores the first-order response and, when scattering is enabled, the scattered added-light response as well. The time-step results are then reconstructed by weighting those cached unit responses with the true directional fluxes of each row.
 
 With `all_in_turtle=false`, the diffuse directions and their unit responses stay
 cached when the explicit sun moves. Only the current solar direction is
@@ -300,6 +300,15 @@ days. One replaceable solar slot avoids retaining a new copy of the diffuse
 cache for each sun position. Changing the scene, optical models, or numerical
 options through `update_scene!`, `update_models!`, or `update_options!` rebuilds
 the cache.
+
+After `PlantGeom.add_ground!(scene; ...)`, the next `run_light(sim, row)`
+detects the replaced face map and rebuilds the prepared data once. The check
+compares the face map by identity and reads the scene revision, without
+scanning triangles. A revision change alone can indicate an MTG edit with
+outdated geometry. In this case, rebuild the scene geometry and pass it to
+`update_scene!(sim, new_scene)` before running again. Direct in-place edits to
+vertices or attributes can leave both checks unchanged. Explicitly refresh
+the geometry and use `update_scene!` after such edits.
 
 The main effect is therefore still on runtime, not on physics, but the optimization is now stronger than a simple first-order shortcut. It is especially useful for long series on an unchanged scene and for manual simulation loops where you run a few steps, pause, inspect or grow the scene, and then explicitly rebuild the cache when geometry or optics change.
 
@@ -320,7 +329,7 @@ when `opf_variables` reuses the same YAML anchor as `component_variables`.
 
 This output is useful for coupled models such as PlantBiophysics that need a sky-view fraction on each MTG object. When requested, `read_options` sets `LightOptions.include_sky_fraction=true`, and `attach_light_step!` / `attach_light_series!` can export it back to the MTG with `fields=[:sky_fraction]`.
 
-The calculation reuses the same directional visible-area machinery as the light interception code. Because it is an additional output and not needed for the core light budget, it is not stored unless the output variable is requested or `LightOptions(include_sky_fraction=true)` is constructed directly in Julia.
+See [Longwave sky-view factor](outputs.md#longwave-sky-view-factor) for the two-face convention, raw turtle quadrature, and export behavior.
 
 ### `cache_pixel_table`
 
@@ -397,11 +406,11 @@ For normal scientific runs, these options are usually left enabled. Turning them
 
 ### `java_logged_turtle_dirs`
 
-Compatibility/debug option for Java-style turtle direction logging.
-
-This parameter is there for parity rather than for modeling. In principle, two turtle constructions can be mathematically "the same" while still differing slightly because of ordering, logging history, or Float32-level implementation details. Those small differences matter when the goal is to reproduce historical Java results as closely as possible.
-
-When `java_logged_turtle_dirs` is enabled, `build_turtle` uses the compatibility path based on Java-style directions. That can be useful during fixture matching or debugging old workflows, but it should not be treated as a scientific calibration parameter. For ordinary use, the default behavior is usually the right choice.
+Leave this option at its default, `false`, for standard simulations and when
+using a SkyDomes model. Set it to `true` to reproduce legacy ARCHIMED Java
+directions. The six-sector grid uses logged vectors. Larger grids reproduce
+the Java construction in single precision. SkyDomes requires the standard
+directions and raises an error if this option is enabled.
 
 ### `meteo_range`
 

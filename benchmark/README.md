@@ -24,6 +24,48 @@ both compared revisions. Loading the suite alone does not execute benchmark
 setup or the measured operations. Preserve identical forcing, geometry, and
 output-retention settings when comparing timings.
 
+## Directional light
+
+Load `benchmark/light_vector.jl` in the benchmark environment and call
+`LightVectorBench.run_cases()`. Use the same file on a baseline revision.
+It detects whether the solver supports directional light. The fixture has
+400 leaf plates and 16 transparent bud probes. Each median covers 31 warm
+batches of 20 cached steps or one uncached step per batch. The timer excludes
+scene creation, compilation and the first solve. The separate table timing
+includes filtering and materializing the selected columns.
+
+For matched raster timings, load the same file in an environment containing
+this checkout, PlantGeom, GeometryBasics, KernelAbstractions and a device
+package. For example, on Apple Silicon use
+
+```julia
+using Metal, KernelAbstractions
+include("benchmark/light_vector.jl")
+device = KernelAbstractions.get_backend(Metal.MtlArray(zeros(Float32, 1)))
+LightVectorBench.run_raster_cases(device)
+```
+
+Use `selected=false` for the CPU-only directional implementation on the
+original PR branch. Both backends use the same scene, sky and 5 mm pixels
+with radiation and pixel caches off. The three cases cover finite and toric
+domains without scattering, then finite geometry with up to three scattering
+iterations. The timer includes the full warm solve, returned maps and device
+synchronization. Bytes count Julia host allocations. Each run checks the
+resolved backend, hits and absorbed fluxes, and reports the largest
+absolute PAR power difference (W) and Euclidean distance between vectors.
+
+For a second comparison on curved botanical geometry, run
+`LightVectorBench.run_coffee(device)`. This uses the first configured weather
+row of `example_2`, 25 ground cells, toric 5 mm pixels, 16 diffuse sectors and
+a separate sun. The timed cases compare the default and metamer selection.
+The untimed comparison reports errors for every type, including the ground.
+
+To include PlantSimEngine publication, use the `benchmark/plantsimengine`
+environment. Load `benchmark/plantsimengine/selected_outputs.jl` and call
+`SelectedOutputBench.run_cases()`. Both cases advance the same fixed scene
+one step with output history disabled. Leaves receive aPPFD and buds receive
+incident PAR. Only the second case also sends the light vector to buds.
+
 The `Coffee` group covers the complete coffee scene with 2,500 ground cells:
 
 - `end-to-end 46 sectors scattering 5 mm` includes configuration and scene

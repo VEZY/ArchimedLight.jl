@@ -1,3 +1,63 @@
+@testitem "DateTime inference requires regular radiation intervals" tags=[:meteo, :fast, :temporal_resolution] begin
+    using Dates
+    options = ArchimedLight.LightOptions(turtle_sectors=6, all_in_turtle=false)
+    start = DateTime(2026, 6, 1, 8)
+    data = (; date=start .+ Minute.([0, 30, 90]), Ri_PAR_f=fill(500.0, 3),
+        Ri_NIR_f=fill(50.0, 3), sun_azimuth=fill(180.0, 3),
+        sun_elevation=fill(35.0, 3), direct_fraction=fill(0.5, 3))
+    function intervals(table)
+        rows = ArchimedLight.prepare_meteo(table, options)
+        return map(collect(enumerate(rows))) do (i, row)
+            step = ArchimedLight._resolve_meteo_step(row, options; row_index=i).step
+            (step.start_hour, step.end_hour)
+        end
+    end
+    @test_throws ArgumentError intervals(data)
+    report = ArchimedLight.check_meteo(data; options)
+    @test any(message -> occursin("step_duration", message), report.errors)
+    @test_throws ArgumentError intervals(merge(data, (; date=fill(start, 3))))
+    @test intervals(merge(data, (; date=start .+ Minute.([0, 30, 60])))) ==
+        [(8.0, 8.5), (8.5, 9.0), (9.0, 9.5)]
+    @test intervals(merge(data, (; duration=[1800.0, 3600.0, 3600.0]))) ==
+        [(8.0, 8.5), (8.5, 9.5), (9.5, 10.5)]
+    @test intervals(merge(data, (; step_duration=Minute.([30, 30, 60]),
+        radiation_timestamp=fill(:end, 3)))) ==
+        [(7.5, 8.0), (8.0, 8.5), (8.5, 9.5)]
+    @test intervals(merge(data, (; duration=fill(Minute(30), 3),
+        radiation_timestamp=fill(:center, 3)))) ==
+        [(7.75, 8.25), (8.25, 8.75), (9.25, 9.75)]
+end
+
+@testitem "Weather files use the same interval rules as tables" tags=[:meteo, :fast, :temporal_resolution] begin
+    using Dates
+    mktempdir() do directory
+        file = joinpath(directory, "meteo.csv")
+        function weather(hours; column="", values=("", "", ""))
+            open(file, "w") do io
+                println(io, "#' latitude: 43.6")
+                println(io, "date;T;Wind;Rh;clearness;Ri_SW_f", column)
+                for (hour, value) in zip(hours, values)
+                    println(io, "2026-06-01T", hour, ":00;25.0;1.0;0.6;0.5;500.0", value)
+                end
+            end
+            ArchimedLight.read_meteo(file)
+        end
+        irregular = ("08:00", "08:30", "09:30")
+        @test_throws ArgumentError weather(irregular)
+        @test_throws ArgumentError weather(("08:00", "08:00", "08:30"))
+        regular = weather(("08:00", "08:30", "09:00"))
+        @test first(regular).date == DateTime(2026, 6, 1, 8)
+        seconds(rows) = [ArchimedLight._duration_seconds_strict(row.duration) for row in rows]
+        @test seconds(regular) == fill(1800.0, 3)
+        for column in (";duration", ";step_duration")
+            rows = weather(irregular; column, values=(";1800", ";3600", ";3600"))
+            @test seconds(rows) == [1800.0, 3600.0, 3600.0]
+        end
+        bounded = weather(irregular; column=";hour_end", values=(";08:30:00", ";09:30:00", ";10:30:00"))
+        @test seconds(bounded) == [1800.0, 3600.0, 3600.0]
+    end
+end
+
 @testitem "Temporal inputs are strict only when astronomy needs them" tags=[:meteo, :fast, :temporal_resolution] begin
     options = ArchimedLight.LightOptions(turtle_sectors=6, all_in_turtle=false)
     explicit = (

@@ -4,67 +4,168 @@ CurrentModule = ArchimedLight
 
 # GPU Backends And Benchmarks
 
-ArchimedLight provides one experimental GPU implementation:
-[`RasterGPUBackend`](@ref). It is written with KernelAbstractions and can target
-Metal, CUDA, oneAPI, AMDGPU, or the KernelAbstractions CPU backend supplied by
-the calling environment.
-
-GPU packages are optional. ArchimedLight depends on KernelAbstractions, but it
-does not make Metal or another vendor runtime a required package dependency.
+Use the experimental [`RasterGPUBackend`](@ref) to project triangle scenes
+with KernelAbstractions. The default simulation runs on the CPU. GPU packages
+are optional.
 
 ## Minimal Setup
 
-Construct the array backend in the package that owns the device, then pass it to
-ArchimedLight:
+Load Metal on Apple Silicon or replace `import Metal` with `import CUDA`
+on an NVIDIA system. This example uses the bundled plant scene.
 
 ```julia
 using ArchimedLight
-using KernelAbstractions
-using Metal
+import Metal
 
-device = KernelAbstractions.get_backend(MtlArray(zeros(Float32, 1)))
-interception = RasterGPUBackend(
-    backend=device,
-    max_hits_per_pixel=128,
-    tile_size=1,
-    tile_face_capacity=128,
-    edge_accumulation=:auto,
-)
-scattering = RasterGPUScatteringBackend(interception)
-
-sim, meteo = read_simulation(
-    joinpath(dirname(dirname(pathof(ArchimedLight))), "example_1", "config.yml"),
-    interception_backend=interception,
-    scattering_backend=scattering,
-)
+config = pkgdir(ArchimedLight, "example_1", "config.yml")
+gpu = RasterGPUBackend(max_hits_per_pixel=128, tile_face_capacity=128)
+sim, meteo = read_simulation(config; interception_backend=gpu)
 step = run_light(sim, first(meteo))
+
+info = cache_summary(sim)
+@show info.requested_backend info.resolved_backend info.device
 ```
 
-Replace `MtlArray` with the corresponding array type for another
-KernelAbstractions backend, i.e. `CuArray` for CUDA, `ROCArray` for AMDGPU and `oneArray` for oneAPI.
+Check `info.device` after the first step, especially when comparing timings.
+Before preparation, `resolved_backend` and `device` are both `nothing`.
+The CPU reference keeps `device=nothing`. Portable kernel tests report
+`KernelAbstractions.CPU()`.
+
+## Backend Selection
+
+Pass a selector to `interception_backend` in `LightSimulation` or
+`read_simulation`.
+
+| Selector | Behavior |
+|:--|:--|
+| `:raster_cpu` | Run the CPU reference implementation. This is the default. |
+| `:raster_gpu` | Require a functional device with atomic support from a loaded Metal or CUDA package. Raise an error if neither qualifies. |
+| `:ka_cpu` | Run the KernelAbstractions kernels on `KernelAbstractions.CPU()` for portable tests. |
+| `:auto` | Consider a GPU at 100,000 faces for periodic scenes or Metal at 60,000 faces for finite scenes. Otherwise use the CPU reference. |
+
+Automatic selection keeps the CPU for scattering, the on-disk pixel cache
+(`cache_pixel_table`) and the `debug_drop_leading_hit` diagnostic. The latter
+two settings apply only to the CPU rasterizer. Select `:raster_cpu` when
+you need them. The radiation cache works with both rasterizers.
+
+The finite threshold includes the cost of the first solve on a new mesh.
+On an M3 Max at 2 mm with seven directions, the CPU was faster at 41,388
+faces and Metal was faster at 59,948 faces on subsampled coffee plants.
+The selector estimates a nominal grid size before it knows the sky
+directions. It divides the mesh bounding-box diagonal by the pixel size,
+rounds up, then adds three pixels. It keeps the CPU if that side exceeds
+1,024 pixels, if the square would exceed five pixels per face or have
+more than 16 faces per pixel, or if the estimated temporary storage
+exceeds the available Metal budget.
+
+Low sun angles can require a taller grid because the vertical pixel spacing
+scales with the absolute vertical component of the ray direction. The GPU
+checks the actual buffer sizes as the grid grows. If a direction exceeds
+a memory or capacity limit, the simulation raises an error. For such skies,
+choose the CPU explicitly or adjust the resolution or GPU limits.
+
+Use `cache_summary(sim).device` after the first step to check the choice.
+Rebuilding a simulation after a scene change reevaluates the choice.
+
+`:auto` uses a size heuristic. It does not time the scene or guarantee a
+speedup. When it selects a GPU, it allows 64 hits per pixel and 128 faces per
+tile. To tune these limits or choose a particular device, pass a backend
+object as in the example above. For an explicit device, set `backend` on
+`RasterGPUBackend` to `KernelAbstractions.get_backend(array)` using an array
+on the target device. Other backends such as AMDGPU and oneAPI require an
+explicit device, atomic support and independent validation.
+
+!!! compat "Migrating CPU validation runs"
+    Replace the former CPU use of `:raster_gpu` with `:ka_cpu`. For code
+    that constructs `RasterGPUBackend`, `RasterGPUBackendConfig` or
+    `RasterGPUScatteringBackend` directly, pass `backend=KernelAbstractions.CPU()`.
+    Omitting `backend` now requests a GPU from a loaded extension.
+
+## Directional Light
+
+Select receivers in the same way as for the CPU raster backend.
+
+```julia
+step = run_light(sim, first(meteo); light_vector_nodes=(:Leaf,))
+tables = component_values(step; outputs=(Leaf=(:aPPFD, :light_vector),))
+```
+
+All components participate in shading. The KernelAbstractions kernels reduce
+the visible pixels to projected areas per node. The same `Float64` routine on
+the host then integrates the scalar budget and the optional PAR moment for
+the requested receivers. It uses the original sky direction, including for
+finite scenes whose raster coordinates change with each projection.
+Requesting directions adds no device transfer, kernel launch or projection.
+Leaving the option unset skips receiver selection and moment storage.
+
+## Terrain And Sky Visibility
+
+Two triangles in the same soil patch can face different directions.
+Low sunlight can illuminate one slope while the other faces away.
+With [opaque ground](theory_scattering.md), only the exposed side receives
+and reflects light. The underside blocks the ray. Both raster backends
+check the side of each triangle before summing by node, so a concave soil
+patch can reflect light between its own slopes. Use nonvertical terrain
+triangles with `opaque(par=..., nir=...)`. Their winding order is immaterial.
+
+Set `include_sky_fraction=true` in `LightOptions` to collect the
+[geometric sky view](outputs.md) during the GPU sky projections. Every
+physical surface blocks the sky for this diagnostic. Virtual sensors let
+the ray through. With the option off, the GPU skips the sky-view buffer
+and its reduction.
+
+## Reusing Projections
+
+By default, scattering follows the interception device. It builds transfer
+links during first-order projection. The explicit sun contributes only to
+direct illumination. A separate scattering solve or an explicit
+`scattering_backend=RaycastScatteringBackend()` can require its own projections.
+Additional shortwave bands share visibility within a step.
+
+`LightSimulation` reuses device buffers across steps. Finite scenes still
+prepare rotated coordinates on the host for each new projection. With
+`LightOptions(cache_radiation=true)`, both raster backends can also reuse
+directional responses. The GPU computes visibility and the host keeps the
+reduced per-node areas in `Float64`. Changing only the fluxes on a cached
+grid needs no new first-order projection or device read. With
+`all_in_turtle=false`, moving the sun replaces a single solar response and
+preserves the fixed sky sectors.
+
+The `memory_limit_bytes` keyword of `LightSimulation` bounds retained
+directional responses, including cached scattering buffers. Separate
+working space is needed for geometry and the raster. Inspect
+`cache_summary(sim).resident_bytes` and `cached_turtle_count` after a run.
+If responses exceed the available budget, `mode=:topology_fallback`
+allows the simulation to continue without retaining them. After editing a
+tree, rebuild the geometry and call `update_scene!(sim, scene)`.
 
 ## Configuration
 
-`max_hits_per_pixel` bounds the full visibility stack retained for one raster
-cell. `tile_size` and `tile_face_capacity` control face binning. A tile overflow
-or hit-stack overflow is reported as an error rather than silently changing the
-result.
+`max_hits_per_pixel` bounds the full visibility stack per pixel. Opaque
+ground requires this stack even for first-order light. `tile_size` and
+`tile_face_capacity` control face binning. For projections that need only
+the uppermost hit, use `top_hit_tile_size` and `top_hit_tile_face_capacity`.
+A tile or stack overflow raises an error. Increase the reported capacity
+and check available memory before retrying.
 
-`edge_accumulation` accepts:
+The `edge_accumulation` option controls how the scattering solver counts
+links between nodes. It is independent of the interception selector.
 
-- `:auto`, which selects dense atomics when supported and affordable;
-- `:dense_atomic`, which requires backend atomic support and a dense edge matrix
-  within `dense_edge_limit_bytes`;
-- `:sparse_host_reduce`, which returns counted packed keys for host reduction.
+- `:auto` compares storage requirements for dense and sparse counts.
+- `:dense_atomic` requires a dense edge matrix within `dense_edge_limit_bytes`.
+- `:sparse_host_reduce` sends packed keys and counts to the host for reduction.
 
-The dense kernels use `@atomic :monotonic`. They require working atomics from
-the device package and KernelAbstractions, but they do not rely on
-acquire/release ordering.
+For large dense matrices, the device can pack nonzero links before the
+host reads them. If the packed list exceeds its buffer, the solver reads the
+dense counts. For lamps the device counts contacts per emitter and receiver
+when the table fits and saves space. Otherwise the host reads the hit stacks.
 
 ## Metal Environment
 
-Metal 1.10.3 is the minimum supported release for the required atomic behavior.
-That minimum compatibility is declared only in the dedicated GPU environment:
+Metal 1.10.3 is the minimum compatible version in the optional package
+extension and the dedicated GPU test environment. Both test environments
+load this checkout through a relative package source. Run the focused suite
+from the repository root.
 
 ```sh
 julia --project=test/gpu -e 'using Pkg; Pkg.instantiate()'
@@ -78,17 +179,17 @@ optional local run or `required` when unavailable Metal hardware must fail
 validation.
 
 Metal.jl 1.10.3 reports KernelAbstractions atomic support only when the active
-toolchain exposes MSL 4.1 or newer. The package version supplies the registered
-implementation, but it cannot upgrade the system Metal compiler; the strict
-suite fails before launching kernels when `supports_atomics(device)` is false.
+toolchain exposes MSL 4.1 or newer. The kernels use `:monotonic` ordering.
+The strict suite fails before launching kernels if
+`KernelAbstractions.supports_atomics(device)` is false.
 
 ## CUDA Validation
 
-In a Julia environment containing CUDA and this ArchimedLight checkout, run the
-NVIDIA regression from the repository root:
+Run the NVIDIA regression from the repository root.
 
-```julia
-include("test/gpu/cuda-runtests.jl")
+```sh
+julia --project=test/gpu/cuda -e 'using Pkg; Pkg.instantiate()'
+julia --project=test/gpu/cuda test/gpu/cuda-runtests.jl
 ```
 
 On a cluster, run it on an allocated GPU compute node. The suite requires a
@@ -99,12 +200,11 @@ compilation settings.
 
 ## Validation
 
-Use `validate=true` while bringing up a new device backend. The native raster
-path compares device projections against the CPU raster reference and reports a
-failure instead of switching backends.
-
-The normal CPU-focused suite also exercises RasterGPU on
-`KernelAbstractions.CPU()`:
+The Metal and CUDA suites compare directional light, sky visibility,
+one-sided ground, cache reuse with a moving sun, scattering and lamp contacts
+against CPU results. The `validate` field alone performs no numerical
+comparison. The normal test suite exercises the same kernel logic on
+`KernelAbstractions.CPU()`.
 
 ```sh
 julia --project=test test/runtests.jl
@@ -112,7 +212,12 @@ julia --project=test test/runtests.jl
 
 ## Benchmarks
 
-The repository retains general CPU/RasterGPU benchmarks:
+For a projection comparison, disable `cache_radiation` and `cache_pixel_table`
+on both backends. For a time series, measure the first step, a repeated sky
+and a moving sun separately with identical cache settings. Warm up each case
+before timing and synchronize the device before stopping the timer.
+
+Run the following scripts from the repository root.
 
 ```sh
 julia --project=benchmark benchmark/backend_comparison.jl
@@ -124,10 +229,3 @@ The comparison scripts accept environment variables for backend selection,
 sample counts, workgroup size, hit capacity, raster tile sizes, edge
 accumulation, and optional TSV output. Always record the resolved backend and
 compare scientific totals with the CPU reference when evaluating a new device.
-
-## Backend Selection
-
-Prefer `RasterCPUBackend` for small one-shot workloads and reference results.
-Use `RasterGPUBackend` when the projected raster and scene complexity are large
-enough to amortize device setup, especially when a `LightSimulation` is reused
-across multiple time steps.

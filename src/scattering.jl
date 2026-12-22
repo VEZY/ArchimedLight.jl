@@ -683,19 +683,24 @@ end
 @inline _profile_flag_at(flag::Bool, ::Int) = flag
 @inline _profile_flag_at(flag, i::Int) = Bool(flag[i])
 
+@inline function _merge_dense_edge!(edge_counts, node_ids, pair_idx, count)
+    n_nodes = length(node_ids)
+    to_idx = ((pair_idx - 1) ÷ n_nodes) + 1
+    from_idx = ((pair_idx - 1) % n_nodes) + 1
+    edge = _pack_scattering_edge(node_ids[to_idx], node_ids[from_idx])
+    edge_counts[edge] = get(edge_counts, edge, 0) + count
+    return nothing
+end
+
 function _merge_dense_edge_counts!(
     edge_counts::Dict{UInt64,Int},
     dense_counts::AbstractVector{<:Integer},
     node_ids::AbstractVector{Int},
 )
-    n_nodes = length(node_ids)
     @inbounds for pair_idx in eachindex(dense_counts)
         count = Int(dense_counts[pair_idx])
         count == 0 && continue
-        to_idx = ((pair_idx - 1) ÷ n_nodes) + 1
-        from_idx = ((pair_idx - 1) % n_nodes) + 1
-        edge = _pack_scattering_edge(node_ids[to_idx], node_ids[from_idx])
-        edge_counts[edge] = get(edge_counts, edge, 0) + count
+        _merge_dense_edge!(edge_counts, node_ids, pair_idx, count)
     end
     return edge_counts
 end
@@ -1428,111 +1433,90 @@ function _rastergpu_auto_dense_edge_accumulation_supported(data::RasterGPUSceneD
     return _rastergpu_dense_edge_counts_fits(data) && KernelAbstractions.supports_atomics(data.backend)
 end
 
-KernelAbstractions.@kernel function _rastergpu_scattering_edge_keys_kernel!(
-    edge_keys,
-    edge_key_counts,
-    counts,
-    nodes,
-    virtual_node_mask,
-    pavement_node_mask,
-    node_ids,
-    max_hits::Int,
+# Both graph representations walk exactly the same sorted stack. Ground hits
+# carry the emitting side until both endpoints of a link have been checked.
+# Keep the edge count unweighted at this stage, so sparse storage still needs
+# at most two entries per adjacent pair in a pixel.
+@inline function _rastergpu_stack_links!(
+    dense, keys, node_ids, nodes, virtual, pavement,
+    base, n_hits, n_nodes, out_base, ground,
 )
-    pixel_idx = @index(Global, Linear)
-    @inbounds begin
-        max_edges = 2 * (max_hits - 1)
-        out_base = (pixel_idx - 1) * max_edges
-        out_slot = 0
-        n_hits = Int(counts[pixel_idx])
-        if n_hits > 1
-            stack_base = (pixel_idx - 1) * max_hits
-            nearest_above_idx = 0
-            for h in 1:(n_hits - 1)
-                current_idx = Int(nodes[stack_base+h])
-                if !virtual_node_mask[current_idx]
-                    nearest_above_idx = current_idx
-                end
-
-                from_below_idx = 0
-                for k in (h + 1):n_hits
-                    candidate_idx = Int(nodes[stack_base+k])
-                    if !virtual_node_mask[candidate_idx]
-                        from_below_idx = candidate_idx
-                        break
-                    end
-                end
-
-                if from_below_idx != 0 &&
-                   !(pavement_node_mask[current_idx] && pavement_node_mask[from_below_idx])
+    nearest_above = UInt32(0)
+    out_slot = 0
+    @inbounds for h in 1:(n_hits - 1)
+        current_hit = nodes[base + h]
+        current = _rastergpu_hit_node(current_hit, ground)
+        if !virtual[current]
+            nearest_above = current_hit
+        end
+        for k in (h + 1):n_hits
+            below_hit = nodes[base + k]
+            below = _rastergpu_hit_node(below_hit, ground)
+            virtual[below] && continue
+            if _rastergpu_accept_link(current, below, current_hit, below_hit, true, pavement, ground)
+                if dense === nothing
                     out_slot += 1
-                    to_node = node_ids[current_idx]
-                    from_node = node_ids[from_below_idx]
-                    edge_keys[out_base+out_slot] = _pack_scattering_edge(to_node, from_node)
+                    keys[out_base + out_slot] = _pack_scattering_edge(node_ids[current], node_ids[below])
+                else
+                    idx = (current - 1) * n_nodes + below
+                    @atomic :monotonic dense[idx] += Int32(1)
                 end
-
-                next_idx = Int(nodes[stack_base+h+1])
-                if nearest_above_idx != 0 &&
-                   !(pavement_node_mask[next_idx] && pavement_node_mask[nearest_above_idx])
+            end
+            break # Even a rejected ground facet blocks the next candidate.
+        end
+        if !iszero(nearest_above)
+            next_hit = nodes[base + h + 1]
+            next = _rastergpu_hit_node(next_hit, ground)
+            above = _rastergpu_hit_node(nearest_above, ground)
+            if _rastergpu_accept_link(next, above, next_hit, nearest_above, false, pavement, ground)
+                if dense === nothing
                     out_slot += 1
-                    to_node = node_ids[next_idx]
-                    from_node = node_ids[nearest_above_idx]
-                    edge_keys[out_base+out_slot] = _pack_scattering_edge(to_node, from_node)
+                    keys[out_base + out_slot] = _pack_scattering_edge(node_ids[next], node_ids[above])
+                else
+                    idx = (next - 1) * n_nodes + above
+                    @atomic :monotonic dense[idx] += Int32(1)
                 end
             end
         end
-        edge_key_counts[pixel_idx] = Int32(out_slot)
+    end
+    return out_slot
+end
+
+KernelAbstractions.@kernel function _rastergpu_scattering_edge_keys_kernel!(
+    edge_keys, edge_key_counts, counts, nodes, virtual_node_mask,
+    pavement_node_mask, node_ids, max_hits::Int, ground,
+)
+    pixel_idx = @index(Global, Linear)
+    @inbounds begin
+        out_base = (pixel_idx - 1) * 2 * (max_hits - 1)
+        hit_base = (pixel_idx - 1) * max_hits
+        n_hits = Int(counts[pixel_idx])
+        filled = n_hits > 1 ? _rastergpu_stack_links!(
+            nothing, edge_keys, node_ids, nodes, virtual_node_mask, pavement_node_mask,
+            hit_base, n_hits, length(node_ids), out_base, ground,
+        ) : 0
+        edge_key_counts[pixel_idx] = Int32(filled)
     end
 end
 
 KernelAbstractions.@kernel function _rastergpu_scattering_dense_counts_kernel!(
-    dense_counts,
-    counts,
-    nodes,
-    virtual_node_mask,
-    pavement_node_mask,
-    max_hits::Int,
-    n_nodes::Int,
+    dense_counts, counts, nodes, virtual_node_mask, pavement_node_mask,
+    max_hits::Int, n_nodes::Int, ground,
 )
     pixel_idx = @index(Global, Linear)
     @inbounds begin
         n_hits = Int(counts[pixel_idx])
         if n_hits > 1
-            stack_base = (pixel_idx - 1) * max_hits
-            nearest_above_idx = 0
-            for h in 1:(n_hits - 1)
-                current_idx = Int(nodes[stack_base+h])
-                if !virtual_node_mask[current_idx]
-                    nearest_above_idx = current_idx
-                end
-
-                from_below_idx = 0
-                for k in (h + 1):n_hits
-                    candidate_idx = Int(nodes[stack_base+k])
-                    if !virtual_node_mask[candidate_idx]
-                        from_below_idx = candidate_idx
-                        break
-                    end
-                end
-
-                if from_below_idx != 0 &&
-                   !(pavement_node_mask[current_idx] && pavement_node_mask[from_below_idx])
-                    dense_idx = (current_idx - 1) * n_nodes + from_below_idx
-                    @atomic :monotonic dense_counts[dense_idx] += 1
-                end
-
-                next_idx = Int(nodes[stack_base+h+1])
-                if nearest_above_idx != 0 &&
-                   !(pavement_node_mask[next_idx] && pavement_node_mask[nearest_above_idx])
-                    dense_idx = (next_idx - 1) * n_nodes + nearest_above_idx
-                    @atomic :monotonic dense_counts[dense_idx] += 1
-                end
-            end
+            _rastergpu_stack_links!(
+                dense_counts, nothing, nothing, nodes, virtual_node_mask, pavement_node_mask,
+                (pixel_idx - 1) * max_hits, n_hits, n_nodes, 0, ground,
+            )
         end
     end
 end
 
 function _rastergpu_scattering_edge_keys_from_device_stacks(data::RasterGPUSceneData)
-    n_pixels = length(data.overflow_host)
+    n_pixels = data.active_plotbox.nx * data.active_plotbox.ny
     max_hits = data.max_hits_per_pixel
     max_edges = 2 * (max_hits - 1)
     (n_pixels == 0 || max_edges <= 0) && return (keys=UInt64[], counts=Int32[], max_edges=max_edges)
@@ -1555,16 +1539,19 @@ function _rastergpu_scattering_edge_keys_from_device_stacks(data::RasterGPUScene
         data.virtual_node_mask_dev,
         data.pavement_node_mask_dev,
         data.node_ids_dev,
-        max_hits;
+        max_hits,
+        Val(data.opaque !== nothing);
         ndrange=n_pixels,
     )
     KernelAbstractions.synchronize(data.backend)
 
     edge_key_len = n_pixels * max_edges
-    length(data.edge_keys_host) < edge_key_len && resize!(data.edge_keys_host, edge_key_len)
-    length(data.edge_key_counts_host) < n_pixels && resize!(data.edge_key_counts_host, n_pixels)
-    copyto!(data.edge_keys_host, edge_keys_dev)
-    copyto!(data.edge_key_counts_host, edge_key_counts_dev)
+    # A finite canvas can shrink after a low sun. Only the active prefix
+    # belongs to this projection, even when device capacity is larger.
+    resize!(data.edge_keys_host, edge_key_len)
+    resize!(data.edge_key_counts_host, n_pixels)
+    copyto!(data.edge_keys_host, 1, edge_keys_dev, 1, edge_key_len)
+    copyto!(data.edge_key_counts_host, 1, edge_key_counts_dev, 1, n_pixels)
 
     return (
         keys=data.edge_keys_host,
@@ -1572,6 +1559,72 @@ function _rastergpu_scattering_edge_keys_from_device_stacks(data::RasterGPUScene
         max_edges=max_edges,
     )
 end
+
+# After projection the tile candidate list is dead until the next binning
+# pass. Reuse its Int32 storage for a length followed by (pair index, count)
+# records. Each matrix element has one writer. The final graph sorts the
+# packed node IDs, so the order of the atomic reservations is immaterial.
+KernelAbstractions.@kernel function _rastergpu_compact_dense_edges_kernel!(
+    packed, dense_counts, capacity::Int,
+)
+    pair_idx = @index(Global, Linear)
+    @inbounds begin
+        count = dense_counts[pair_idx]
+        if !iszero(count)
+            slot = @atomic :monotonic packed[1] += Int32(1)
+            if slot <= capacity
+                packed[2 * Int(slot)] = Int32(pair_idx)
+                packed[2 * Int(slot) + 1] = count
+            end
+        end
+    end
+end
+
+# Return the number of records copied, or nothing to read the intact matrix.
+# A record occupies two Int32 words. Stop writing before the packed form
+# would exceed either scratch capacity or the original dense transfer.
+function _rastergpu_read_compact_edges!(host, dense, packed, backend, workgroupsize)
+    n_pairs = length(dense)
+    n_pairs <= typemax(Int32) || return nothing
+    capacity = (min(length(packed), n_pairs) - 1) ÷ 2
+    capacity > 0 || return nothing
+    clear = _rastergpu_clear_dense_counts_kernel!(backend, workgroupsize)
+    clear(packed; ndrange=1)
+    compact = _rastergpu_compact_dense_edges_kernel!(backend, workgroupsize)
+    compact(packed, dense, capacity; ndrange=n_pairs)
+    KernelAbstractions.synchronize(backend)
+    copyto!(host, 1, packed, 1, 1)
+    n = Int(host[1])
+    n > capacity && return nothing
+    n > 0 && copyto!(host, 1, packed, 2, 2 * n)
+    return n
+end
+
+# Two short reads and a kernel dispatch break even later when staging
+# through private memory. Keep the same threshold for scratch allocation.
+_rastergpu_compact_dense_enabled(n_nodes, shared) = n_nodes >= (shared ? 256 : 1536)
+
+function _rastergpu_merge_device_dense_edges!(edge_counts, data::RasterGPUSceneData)
+    ids = data.prepared.geometry.node_ids
+    dense = data.dense_edge_counts_dev
+    dense isa Vector && return _merge_dense_edge_counts!(edge_counts, dense, ids)
+
+    host = data.dense_edge_counts_host
+    if _rastergpu_compact_dense_enabled(length(ids), KernelAbstractions.supports_unified(data.backend))
+        n = _rastergpu_read_compact_edges!(host, dense, data.tile_faces_dev,
+            data.backend, data.workgroupsize)
+        if n !== nothing
+            @inbounds for i in 1:n
+                _merge_dense_edge!(edge_counts, ids, Int(host[2*i-1]), Int(host[2*i]))
+            end
+            return edge_counts
+        end
+    end
+    copyto!(host, dense)
+    return _merge_dense_edge_counts!(edge_counts, host, ids)
+end
+
+include("rastergpu_emitters.jl")
 
 function _rastergpu_accumulate_device_scattering_edges!(
     edge_counts::Dict{UInt64,Int},
@@ -1609,12 +1662,7 @@ function _rastergpu_accumulate_device_scattering_edges!(
     n_pairs = n_nodes * n_nodes
     n_pairs == 0 && return edge_counts
     if _rastergpu_use_fused_dense_edges(data)
-        copyto!(data.dense_edge_counts_host, data.dense_edge_counts_dev)
-        return _merge_dense_edge_counts!(
-            edge_counts,
-            data.dense_edge_counts_host,
-            data.prepared.geometry.node_ids,
-        )
+        return _rastergpu_merge_device_dense_edges!(edge_counts, data)
     end
 
     clear_kernel = _rastergpu_clear_dense_counts_kernel!(data.backend, data.workgroupsize)
@@ -1631,18 +1679,53 @@ function _rastergpu_accumulate_device_scattering_edges!(
             data.virtual_node_mask_dev,
             data.pavement_node_mask_dev,
             data.max_hits_per_pixel,
-            n_nodes;
+            n_nodes,
+            Val(data.opaque !== nothing);
             ndrange=n_pixels,
         )
         KernelAbstractions.synchronize(data.backend)
     end
 
-    copyto!(data.dense_edge_counts_host, data.dense_edge_counts_dev)
-    return _merge_dense_edge_counts!(
-        edge_counts,
-        data.dense_edge_counts_host,
-        data.prepared.geometry.node_ids,
-    )
+    return _rastergpu_merge_device_dense_edges!(edge_counts, data)
+end
+
+# The standalone scattering API projects its own sky. A complete light
+# step feeds the same accumulator while the first-order stacks are live.
+struct _RasterGPUScatteringCounts
+    edges::Dict{UInt64,Float64}
+    scratch::Dict{UInt64,Int}
+    weighted_hits::Vector{Float64}
+end
+
+_RasterGPUScatteringCounts(data::RasterGPUSceneData) = _RasterGPUScatteringCounts(
+    Dict{UInt64,Float64}(), Dict{UInt64,Int}(), zeros(length(data.prepared.geometry.node_ids)),
+)
+
+function _accumulate_rastergpu_scattering!(out::_RasterGPUScatteringCounts, data, hits, weight)
+    @inbounds for idx in eachindex(out.weighted_hits)
+        out.weighted_hits[idx] += weight * hits[idx]
+    end
+    _rastergpu_accumulate_device_scattering_edges!(empty!(out.scratch), data)
+    if data.opaque === nothing
+        _merge_weighted_edges!(out.edges, out.scratch, weight)
+    else
+        # The paired-direction denominator is 2H. Only one member of a
+        # +/- pair can leave a ground facet. Double those allowed sources
+        # once, after compaction, and count coplanar shared edges once.
+        ground = data.opaque
+        duplicates = _rastergpu_host_values!(ground.duplicates_host, ground.duplicates)
+        for (i, node_idx) in enumerate(ground.ground_nodes)
+            out.weighted_hits[node_idx] -= weight * duplicates[i]
+        end
+        geometry = data.prepared.geometry
+        for (edge, count) in out.scratch
+            source = geometry.node_index[_unpack_scattering_from(edge)]
+            model = data.prepared.node_interception_by_index[source]
+            factor = _is_opaque_interception(model) ? 2.0 : 1.0
+            out.edges[edge] = get(out.edges, edge, 0.0) + weight * count * factor
+        end
+    end
+    return nothing
 end
 
 function _pair_counts_from_rastergpu_projections(
@@ -1650,25 +1733,15 @@ function _pair_counts_from_rastergpu_projections(
     turtle::TurtleGrid,
     options::LightOptions,
 )
-    geometry = data.prepared.geometry
-    edge_counts = Dict{UInt64,Float64}()
-    directional_edges = Dict{UInt64,Int}()
-    weighted_hits_by_node = zeros(Float64, length(geometry.node_ids))
-
+    out = _RasterGPUScatteringCounts(data)
     for sector in turtle.sectors
         weight = _scattering_direction_weight(sector)
         weight > 0.0 || continue
         _rastergpu_project_direction!(data, sector.direction, options; accumulate_dense_edges=true)
-        copyto!(data.node_counts_host, data.node_counts_dev)
-        @inbounds for idx in eachindex(weighted_hits_by_node)
-            weighted_hits_by_node[idx] += weight * data.node_counts_host[idx]
-        end
-        empty!(directional_edges)
-        _rastergpu_accumulate_device_scattering_edges!(directional_edges, data)
-        _merge_weighted_edges!(edge_counts, directional_edges, weight)
+        hits = _rastergpu_host_values!(data.node_counts_host, data.node_counts_dev)
+        _accumulate_rastergpu_scattering!(out, data, hits, weight)
     end
-
-    return _edge_counts_from_packed(edge_counts), weighted_hits_by_node
+    return _edge_counts_from_packed(out.edges), out.weighted_hits
 end
 
 """
@@ -1686,11 +1759,6 @@ function build_scattering_transfer_graph(
     options::LightOptions,
     backend::RasterGPUScatteringBackend,
 )
-    context = _opaque_ground_context(data.prepared.geometry, models)
-    if context !== nothing
-        topology = _opaque_ground_topology(scene, models, data.prepared, turtle, options, context)
-        return _transfer_graph_from_topology(topology, first, options)
-    end
     pair_counts, weighted_hits_by_node = _pair_counts_from_rastergpu_projections(data, turtle, options)
     topology = _build_scattering_topology_cache(
         scene,
@@ -2228,9 +2296,43 @@ KernelAbstractions.@kernel function _scattering_transfer_by_edge_atomic_kernel!(
     end
 end
 
-KernelAbstractions.@kernel function _scattering_accumulate_added_kernel!(added, next)
-    i = @index(Global, Linear)
-    @inbounds added[i] += next[i]
+# Fuse convergence partial sums into the existing update. Adjacent lanes
+# read adjacent nodes and each lane adds at most this many values.
+const _SCATTERING_REDUCTION_WIDTH = 16
+
+KernelAbstractions.@kernel function _scattering_accumulate_added_kernel!(
+    added, next, partials, first_order::Bool, stride::Int, n_nodes::Int,
+)
+    lane = @index(Global, Linear)
+    T = eltype(next)
+    subtotal = zero(T)
+    nonnegative = true
+    i = lane
+    @inbounds while i <= n_nodes
+        value = next[i]
+        added[i] = first_order ? value : added[i] + value
+        subtotal += value
+        nonnegative &= value >= zero(T)
+        i += stride
+    end
+    # Signed inputs could cancel. Request the original full reduction.
+    @inbounds partials[lane] = ifelse(nonnegative, subtotal, -one(T))
+end
+
+function _scattering_order_converged!(partials::Vector{T}, scratch, next_dev, threshold) where {T}
+    total = sum(Float64, partials)
+    # Bound roundoff for nonnegative orders, including the host Float64
+    # reductions and possible flushing of device subnormals. If the bound
+    # intersects the strict stopping threshold, preserve the original order
+    # of summation and precision, including on Float32-only devices.
+    n = length(scratch)
+    rtol = 2 * (_SCATTERING_REDUCTION_WIDTH * eps(T) + n * eps(Float64))
+    radius = rtol * total + n * Float64(floatmin(T))
+    if all(>=(zero(T)), partials) && isfinite(total) && abs(total - threshold) > radius
+        return total < threshold
+    end
+    copyto!(scratch, next_dev)
+    return sum(x -> Float64(x), scratch) < threshold
 end
 
 function _dense_scattering_graph(graph::ScatteringTransferGraph)
@@ -2462,19 +2564,19 @@ function _propagate_scattering_one_band_device_dense_only_static(
     thr = options.scattering_stop_ratio * max(ref, eps(Float64))
     n_edges = static_device_arrays.n_edges
 
-    current_dev = KernelAbstractions.allocate(backend, scattering_eltype, n_nodes)
-    next_dev = KernelAbstractions.allocate(backend, scattering_eltype, n_nodes)
-    added_dev = KernelAbstractions.allocate(backend, scattering_eltype, n_nodes)
+    options.scattering_max_iter > 0 || return zeros(n_nodes), 0, false
+    shared = KernelAbstractions.supports_unified(backend)
+    current_dev = KernelAbstractions.allocate(backend, scattering_eltype, n_nodes; unified=shared)
+    next_dev = KernelAbstractions.allocate(backend, scattering_eltype, n_nodes; unified=shared)
+    added_dev = KernelAbstractions.allocate(backend, scattering_eltype, n_nodes; unified=shared)
     hit_energy_dev = KernelAbstractions.allocate(backend, scattering_eltype, n_nodes)
     coeff_dev = _scattering_coeff_device_array(graph, coeff_by_node, default_coeff, backend, scattering_eltype)
-    zero_host = zeros(scattering_eltype, n_nodes)
-    next_host = Vector{scattering_eltype}(undef, n_nodes)
+    n_partials = cld(n_nodes, _SCATTERING_REDUCTION_WIDTH)
+    partials = Vector{scattering_eltype}(undef, n_partials)
     added_host = Vector{scattering_eltype}(undef, n_nodes)
 
+    # Every other buffer is overwritten on its first use.
     KernelAbstractions.copyto!(backend, current_dev, initial)
-    KernelAbstractions.copyto!(backend, next_dev, zero_host)
-    KernelAbstractions.copyto!(backend, added_dev, zero_host)
-    KernelAbstractions.copyto!(backend, hit_energy_dev, zero_host)
 
     hit_kernel = _scattering_hit_energy_kernel!(backend, workgroupsize)
     zero_kernel = _scattering_zero_kernel!(backend, workgroupsize)
@@ -2509,16 +2611,16 @@ function _propagate_scattering_one_band_device_dense_only_static(
                 ndrange=n_nodes,
             )
         end
-        add_kernel(added_dev, next_dev; ndrange=n_nodes)
+        # The transfer consumed the previous order. Its buffer can now
+        # hold the partial sums until it becomes the next output buffer.
+        add_kernel(added_dev, next_dev, current_dev, it == 1, n_partials, n_nodes; ndrange=n_partials)
         KernelAbstractions.synchronize(backend)
-
-        copyto!(next_host, next_dev)
-        total_next = sum(x -> Float64(x), next_host)
-        current_dev, next_dev = next_dev, current_dev
-        if total_next < thr
+        copyto!(partials, 1, current_dev, 1, n_partials)
+        if _scattering_order_converged!(partials, added_host, next_dev, thr)
             converged = true
             break
         end
+        current_dev, next_dev = next_dev, current_dev
     end
 
     copyto!(added_host, added_dev)

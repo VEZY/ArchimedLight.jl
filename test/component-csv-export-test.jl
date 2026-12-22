@@ -190,6 +190,86 @@ end
     end
 end
 
+@testitem "Component CSV selects metrics by display type" tags=[:component_csv, :fast] setup=[ComponentCSVHelper] begin
+    using ArchimedLight
+    using CSV
+    using Tables
+    sim = LightSimulation(ComponentCSVHelper.csv_scene(), ComponentCSVHelper.csv_models();
+        options=ComponentCSVHelper.csv_options())
+    sky = SkyState(180.0, 90.0, 100.0, 50.0, 0.5, 0.5)
+    step = run_light(sim, sky; step_duration_seconds=60., light_vector_nodes=(:Leaf,))
+    outputs = (Leaf=(:aPPFD, :light_vector), Cobblestone=(:Ri_PAR_0_f,))
+    mktempdir() do directory
+        path = joinpath(directory, "selected.csv")
+        write_component_values(path, sim, step; outputs, par_energy_to_photon=5.)
+        rows = Tables.rowtable(CSV.File(path; delim=';'))
+        @test [r.node_id for r in rows] == [2, 5, 4, 6, 3, 1]
+        @test !hasproperty(first(rows), :sky_fraction)
+        @test !hasproperty(first(rows), :Ra_NIR_0_q)
+        for r in rows
+            if r.type == "Leaf"
+                @test r.aPPFD ≈ 5 * step.budget.absorbed_flux.total.par[r.node_id]
+                @test [r.light_vector_x, r.light_vector_y, r.light_vector_z] ≈ step.light_vector[r.node_id]
+                @test ismissing(r.Ri_PAR_0_f)
+            else
+                @test ismissing(r.aPPFD) && ismissing(r.light_vector_z)
+                @test r.Ri_PAR_0_f == step.budget.incident_flux.initial.par[r.node_id]
+            end
+        end
+        write_component_values(path, sim, step; outputs=(Leaf=(:Ra_SW_f,),))
+        leaves = Tables.rowtable(CSV.File(path; delim=';'))
+        @test [r.node_id for r in leaves] == [4, 6, 3, 1]
+        @test_throws ArgumentError write_component_values(path, sim, step; outputs=(Leaf=(:wrong,),))
+    end
+end
+
+@testitem "Selected CSV separates opaque sky view from transmitted PAR" tags=[:component_csv, :sky_fraction, :fast] setup=[ComponentCSVHelper] begin
+    using ArchimedLight
+    using CSV
+    using Tables
+
+    H = ComponentCSVHelper
+    scene = H._synthetic_horizontal_scene([
+        (x0=0., x1=1., y0=0., y1=1., z=0.0, type="Bud"),
+        (x0=0., x1=1., y0=0., y1=1., z=0.1, type="Leaf"),
+    ])
+    models = models_for("plate" => (
+        "Leaf" => translucent(par=0.15, nir=0.3, transparency=0.8),
+        "Bud" => virtual_sensor(),
+    ))
+    options = LightOptions(H.csv_options(); cache_radiation=true, include_sky_fraction=false)
+    sim = LightSimulation(scene, models; options)
+    skies = [SkyState(180., 90., 100., 50., 0.5, 0.5), SkyState(180., -5., 0., 0., 0., 1.)]
+    steps = run_light(sim, skies; step_duration_seconds=60., light_vector_nodes=(:Bud,))
+    @test all(step -> step.sky_fraction === nothing, steps)
+    @test first(steps).directional_par_power[1] > 0
+    @test ArchimedLight._turtle_cache_key(first(steps).turtle, options) ==
+          ArchimedLight._turtle_cache_key(last(steps).turtle, options)
+
+    # A missing type and a selection with no sky metric both skip reconstruction.
+    metadata = first(steps).node_metadata
+    absent = (metrics=(:sky_fraction, :aPPFD), by_type=Dict("Fruit" => (:sky_fraction,), "Leaf" => (:aPPFD,)))
+    @test !ArchimedLight._csv_needs_sky(absent, metadata)
+    @test !ArchimedLight._csv_needs_sky((metrics=(:light_vector,),), metadata)
+
+    mktempdir() do directory
+        path = joinpath(directory, "sky-and-vector.csv")
+        outputs = (Leaf=(:sky_fraction,), Bud=(:sky_fraction, :light_vector))
+        write_component_values(path, sim, steps; outputs)
+        rows = Tables.rowtable(CSV.File(path; delim=';'))
+        buds = filter(row -> row.type == "Bud", rows)
+        leaves = filter(row -> row.type == "Leaf", rows)
+        @test length(buds) == length(leaves) == 2
+        # The opaque longwave view is independent of sun position, transparency
+        # and irradiance. With a single zenith sector its unshaded value is 2.
+        @test all(row -> row.sky_fraction ≈ 2.0, leaves)
+        @test all(row -> ismissing(row.light_vector_z), leaves)
+        @test all(row -> iszero(row.sky_fraction), buds)
+        @test first(buds).light_vector_z ≈ 1.0
+        @test iszero(last(buds).light_vector_z)
+    end
+end
+
 @testitem "Component CSV supports scenes without MTG metadata" tags=[:component_csv, :fast] setup=[ComponentCSVHelper] begin
     using ArchimedLight
     using CSV

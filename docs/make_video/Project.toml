@@ -11,5 +11,5 @@ PlantMeteo = "4630fe09-e0fb-4da5-a846-781cb73437b6"
 ArchimedLight = {path = "../.."}
 
 [compat]
-PlantGeom = "0.20"
+PlantGeom = "0.21"
 PlantMeteo = "0.9"
