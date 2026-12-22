@@ -55,4 +55,55 @@ function AL._diffuse_weights(plan::WeatherArchimedSky, sky, turtle, sky_ids, opt
     return _weights(_unit_sky(model, plan.dome, plan.alpha))
 end
 
+# SkyDomes 1.1 supplies diffuse models but cannot label a precomputed sky.
+# Never infer the order of bands from their values or positions.
+function _prescribed_inputs(sky, names, options)
+    names in ((:PAR, :NIR), (:NIR, :PAR)) || throw(ArgumentError(
+        "Use named PAR and NIR inputs to discrete_sky, for example " *
+        "Idir=(PAR=200.0, NIR=250.0), Idif=(PAR=50.0, NIR=60.0), in W m⁻².",
+    ))
+    iszero(SD.soil_slope(sky).alpha_soil) || throw(ArgumentError(
+        "ArchimedLight requires horizontal irradiance. Set alpha_soil=0 in discrete_sky.",
+    ))
+    alpha = mod(90.0 - options.scene_rotation_deg, 360.0)
+    abs(rem(SD.x_azimuth(sky) - alpha, 360.0, RoundNearest)) <= 1e-10 ||
+        throw(ArgumentError("Sky and scene orientations differ. Use alpha=$alpha in discrete_sky."))
+
+    directions = SD.sector_directions(sky)
+    weights = SD.sector_weights(sky)
+    kinds = SD.sector_kinds(sky)
+    values = SD.sector_irradiance(sky)
+    n = length(sky)
+    length(directions) == length(weights) == length(kinds) == length(values) == n ||
+        throw(ArgumentError("SkyDomes sector arrays must have the same length."))
+    :sky in kinds || throw(ArgumentError(
+        "ArchimedLight requires diffuse sectors. A sun-only DiscreteSky has none.",
+    ))
+    # The per-sector irradiances already include solid angle and projection.
+    sectors = [AL.TurtleSector(i, directions[i], weights[i], kinds[i]) for i in 1:n]
+    par, nir = first(names) == :PAR ? (1, 2) : (2, 1)
+    fluxes = AL.DirectionalFluxes(collect(1:n), getindex.(values, par), getindex.(values, nir))
+    return AL.TurtleGrid(sectors), fluxes
+end
+
+"""
+    run_light(sim, sky::SkyDomes.DiscreteSky; step_duration_seconds, light_vector_nodes=nothing)
+
+Run one step with a horizontal sky containing named `PAR` and `NIR` irradiances
+in W m⁻². Supply at least one diffuse sector and use `all_in_turtle=false`
+for a separate sun. Set `alpha=90 - sim.options.scene_rotation_deg` when building
+the sky. Its sector irradiances bypass the weather-based diffuse model.
+"""
+function AL.run_light(
+    sim::AL.LightSimulation, sky::SD.DiscreteSky;
+    step_duration_seconds=nothing, light_vector_nodes=nothing,
+)
+    isdefined(SD, :waveband_names) || throw(ArgumentError(
+        "A precomputed sky requires SkyDomes with waveband_names support. " *
+        "With SkyDomes 1.1.0, use sky_model on LightSimulation or read_simulation.",
+    ))
+    turtle, fluxes = _prescribed_inputs(sky, SD.waveband_names(sky), sim.options)
+    return AL._run_light_prescribed(sim, turtle, fluxes; step_duration_seconds, light_vector_nodes)
+end
+
 end

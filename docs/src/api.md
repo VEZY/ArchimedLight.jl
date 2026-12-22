@@ -118,7 +118,7 @@ As in SkyDomes, an **instance** keeps its parameters. In particular,
 Use the **type** `ArchimedSky` for a changing sky. The direct beam always
 follows the sun supplied by ArchimedLight.
 
-The extension only changes how the diffuse part of each band is distributed.
+For weather and `SkyState`, the chosen model distributes the diffuse part of each band.
 ArchimedLight still determines the direct and diffuse totals, solar path,
 scene rotation and time integration. Fixed distributions are computed
 once and refreshed by `update_options!`. The model applies to weather and
@@ -448,42 +448,38 @@ are reused throughout the series.
     already include the horizontal projection and sector weighting.
     ArchimedLight cannot infer units from the values.
 
-To use an external sky model, pass an `ArchimedLight.TurtleGrid` and an
-`ArchimedLight.DirectionalFluxes` to `run_light`. For example, these inputs
-reproduce the light budget of the `SkyState` above and request a PAR-weighted
-direction for each receiver.
+Pass a SkyDomes `DiscreteSky` directly to reuse the same sky with
+PlantRayTracer and ArchimedLight. This path requires a SkyDomes version with
+`waveband_names`. With SkyDomes 1.1.0, use [Choosing a diffuse sky model](@ref)
+with weather or a `SkyState`.
 
 ```julia
-turtle = ArchimedLight.build_turtle(options, sky)
-fluxes = ArchimedLight.compute_directional_fluxes(sky, turtle, options)
-step = run_light(sim, turtle, fluxes; step_duration_seconds=1800.0, light_vector_nodes=:all)
+using ArchimedLight
+import SkyDomes
+
+config = joinpath(pkgdir(ArchimedLight), "example_2", "config.yml")
+sim, _ = read_simulation(config)
+update_options!(sim, LightOptions(sim.options; pixel_size=0.01, all_in_turtle=false))
+
+sky = SkyDomes.discrete_sky(
+    Idir=(PAR=200.0, NIR=250.0), Idif=(PAR=50.0, NIR=60.0),
+    theta_dir=40.0, phi_dir=135.0, alpha=90.0 - sim.options.scene_rotation_deg,
+    sky_model=SkyDomes.StandardSky, dome_method=SkyDomes.turtle(46),
+)
+step = run_light(sim, sky; step_duration_seconds=1800.0, light_vector_nodes=:all)
+sum(step.fluxes.par)  # 250 W m⁻²
 ```
 
-Number the sectors from 1 in grid order and use the same IDs in the fluxes.
-Each `ArchimedLight.TurtleSector` points upwards in scene coordinates.
-The `:sky` weights are solid-angle shares that sum to 1. With
-`all_in_turtle=false`, an optional `:sun` sector comes last.
+Name both bands `PAR` and `NIR` in either order. The sky must be horizontal
+(`alpha_soil=0`) with its X axis aligned to the scene as above. Include diffuse
+sectors even when studying the direct beam. SkyDomes omits them if all
+`Idif` values are zero, so a sun-only sky is unsupported. For a diffuse-only
+sky, use `Idir=0.0` and a named `Idif`. Set `all_in_turtle=false` for a separate sun.
 
-For example, suppose a sky model reports 20 and 30 W m⁻² of horizontal PAR
-from two diffuse sectors, plus 50 W m⁻² of direct PAR. The corresponding
-NIR inputs are 10, 15 and 80 W m⁻². These illustrative fluxes already
-include each sector’s weight. Use a finer grid for quantitative work.
-
-```julia
-sectors = [
-    ArchimedLight.TurtleSector(1, (0.0, 0.0, 1.0), 0.75, :sky),
-    ArchimedLight.TurtleSector(2, (0.8, 0.0, 0.6), 0.25, :sky),
-    ArchimedLight.TurtleSector(3, (0.0, 0.6, 0.8), 0.00, :sun),
-]
-grid = ArchimedLight.TurtleGrid(sectors)
-fluxes = ArchimedLight.DirectionalFluxes([1, 2, 3], [20., 30., 50.], [10., 15., 80.])
-step = run_light(sim, grid, fluxes; step_duration_seconds=600., light_vector_nodes=:all)
-```
-
-The sun covers zero solid angle in this grid and contributes half of the
-incoming PAR. The receiver's `light_vector` depends on the PAR that reaches
-it after shading. The [geometric sky view](outputs.md) combines each
-diffuse weight with the visible projected area and direction.
+The supplied directions and fluxes take precedence over the simulation’s
+`sky_model`. A separate sun contributes to the PAR-weighted `light_vector`.
+The [geometric sky view](outputs.md) uses the solid angles of the diffuse
+sectors alone.
 
 With `cache_radiation=true`, both [CPU and GPU rasterizers](gpu_backends.md)
 can reuse the visibility of the fixed sky sectors while the sun moves.

@@ -3887,7 +3887,7 @@ function _run_light_sky_cached(
 end
 
 # One light step from a turtle and its directional fluxes, shared by
-# `run_light(sim, ::SkyState)` and `run_light(sim, ::TurtleGrid, ::DirectionalFluxes)`.
+# native SkyState inputs and skies supplied by package extensions.
 # Without a meteo row, `sky` only labels the result: the extra-band pass gives
 # every extra band zero irradiance and so never reads it.
 function _run_light_turtle_cached(
@@ -4149,57 +4149,8 @@ function run_light(sim::LightSimulation, sky::SkyState; step_duration_seconds=no
     )
 end
 
-"""
-    run_light(sim, turtle::ArchimedLight.TurtleGrid, fluxes::ArchimedLight.DirectionalFluxes;
-              step_duration_seconds, light_vector_nodes=nothing)
-
-Run one step with directions and irradiances supplied by a sky model. Using
-the grid and fluxes generated from a [`SkyState`](@ref) gives the same light
-budget as `run_light(sim, sky)`. When the radiation cache is active,
-steps with the same sky sectors reuse their responses. Only the sun response
-is recomputed when the sun moves.
-
-Arguments:
-
-- `sim`: [`LightSimulation`](@ref) containing the scene, models, options, and
-  lazy cache.
-- `turtle`: the sky discretization, laid out as `ArchimedLight.build_turtle`
-  lays it out. Sector `i` has id `i`. Each direction is a ground-to-sky unit
-  vector in scene coordinates, with a positive vertical component. Sectors with
-  source `:sky` are fixed. Provide at least one. Their weights are shares of
-  the hemisphere's solid angle and sum to 1. An optional `:sun` sector comes
-  last and carries the direct beam. Its weight is unused. A sun sector
-  requires `all_in_turtle=false` in the options.
-- `fluxes`: PAR and NIR irradiance of each sector on a horizontal plane, in
-  `W m^-2`, with `fluxes.sector_ids` equal to the sector ids. If NIR
-  interception is disabled in the options, the NIR fluxes are ignored, as for
-  a `SkyState`.
-
-Keywords:
-
-- `step_duration_seconds`: duration of the step in seconds. This is required
-  for energy integration.
-- `light_vector_nodes` selects organ types, geometry IDs or `:all` on either
-  raster backend. The mean direction uses the incident PAR power from each
-  sector, including the sun. Supply PAR fluxes with the sector weights
-  already applied. The default skips this calculation.
-
-The simulation copies the input sectors and fluxes. The returned `sky` is a
-summary for display. It sums PAR and NIR irradiance and reports the explicit
-sun's share of total shortwave irradiance as the direct fraction. Sun angles
-are geographic. Without a sun sector both angles are `NaN` and all flux is
-reported as diffuse. With `include_sky_fraction=true`, geometric visibility
-uses the solid-angle weights of the sky sectors and excludes the sun.
-
-# Examples
-
-```julia
-turtle = ArchimedLight.build_turtle(options, sky)
-fluxes = ArchimedLight.compute_directional_fluxes(sky, turtle, options)
-step = run_light(sim, turtle, fluxes; step_duration_seconds=1800.0)
-```
-"""
-function run_light(
+# The sector layout and cache ownership rules stay private to ArchimedLight.
+function _run_light_prescribed(
     sim::LightSimulation,
     turtle::TurtleGrid,
     fluxes::DirectionalFluxes;
@@ -4207,8 +4158,8 @@ function run_light(
     light_vector_nodes=nothing,
 )
     step_duration_seconds === nothing && throw(ArgumentError(
-        "run_light(sim, turtle, fluxes) requires `step_duration_seconds`, for example " *
-        "`run_light(sim, turtle, fluxes; step_duration_seconds=1800.0)`.",
+        "A discretized sky requires `step_duration_seconds`, for example " *
+        "`run_light(sim, sky; step_duration_seconds=1800.0)`.",
     ))
     duration = _duration_seconds_strict(
         step_duration_seconds;
@@ -4227,7 +4178,7 @@ function run_light(
     )
 end
 
-# Validate a turtle and its fluxes given by the user, and return copies laid out
+# Validate a turtle and its fluxes supplied by an extension, and return copies laid out
 # as `build_turtle` and `compute_directional_fluxes` lay out their own.
 #
 # The radiation cache relies on this layout without checking it: it matches

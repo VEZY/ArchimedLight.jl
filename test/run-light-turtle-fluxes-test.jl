@@ -62,7 +62,7 @@
     end
 end
 
-@testitem "run_light with a turtle and fluxes reproduces the SkyState route" tags = [:fast, :run_light_turtle] setup = [FixedDiffuseCacheSupport, RunLightTurtleSupport] begin
+@testitem "The internal prescribed sky solver reproduces the SkyState route" tags = [:fast, :run_light_turtle] setup = [FixedDiffuseCacheSupport, RunLightTurtleSupport] begin
     using ArchimedLight
     S = FixedDiffuseCacheSupport
     R = RunLightTurtleSupport
@@ -82,7 +82,7 @@ end
                 nodes = index == 1 ? nothing : [1, 3]
                 expected = run_light(sim_sky, sky; step_duration_seconds=duration, light_vector_nodes=nodes)
                 turtle, fluxes = R.turtle_and_fluxes(options, sky)
-                actual = run_light(sim_turtle, turtle, fluxes; step_duration_seconds=duration, light_vector_nodes=nodes)
+                actual = ArchimedLight._run_light_prescribed(sim_turtle, turtle, fluxes; step_duration_seconds=duration, light_vector_nodes=nodes)
                 @test R.identical_steps(actual, expected)
                 if nodes === nothing
                     @test actual.light_vector === actual.directional_par_power === nothing
@@ -97,7 +97,7 @@ end
     end
 end
 
-@testitem "run_light with a turtle and fluxes ignores NIR when NIR interception is off" tags = [:fast, :run_light_turtle] setup = [FixedDiffuseCacheSupport, RunLightTurtleSupport] begin
+@testitem "The internal prescribed sky solver ignores NIR when NIR interception is off" tags = [:fast, :run_light_turtle] setup = [FixedDiffuseCacheSupport, RunLightTurtleSupport] begin
     using ArchimedLight
     S = FixedDiffuseCacheSupport
     R = RunLightTurtleSupport
@@ -109,7 +109,7 @@ end
         expected = run_light(sim_sky, sky; step_duration_seconds=600.0)
         # Fluxes built from the full sky still carry NIR; the method drops it.
         turtle, fluxes = R.turtle_and_fluxes(options, sky)
-        actual = run_light(sim_turtle, turtle, fluxes; step_duration_seconds=600.0)
+        actual = ArchimedLight._run_light_prescribed(sim_turtle, turtle, fluxes; step_duration_seconds=600.0)
         @test R.identical_steps(actual, expected)
         @test all(iszero, actual.fluxes.nir)
         @test actual.sky.ri_nir_f == 0.0
@@ -134,9 +134,9 @@ end
             for (index, sun) in enumerate(suns)
                 turtle = R.foreign_turtle(sun)
                 fluxes = R.foreign_fluxes(turtle, 80.0 + index, 60.0, 150.0, 120.0 + index)
-                actual = run_light(sim, turtle, fluxes; step_duration_seconds=600.0)
+                actual = ArchimedLight._run_light_prescribed(sim, turtle, fluxes; step_duration_seconds=600.0)
                 fresh = LightSimulation(scene, models; options)
-                expected = run_light(fresh, turtle, fluxes; step_duration_seconds=600.0)
+                expected = ArchimedLight._run_light_prescribed(fresh, turtle, fluxes; step_duration_seconds=600.0)
                 S.compare_steps(actual, expected)
                 # The uncached route solves scattering on the combined field, with a
                 # relative stopping rule, so only first-order results match it exactly.
@@ -144,7 +144,7 @@ end
                     uncached = LightSimulation(
                         scene, models; options=LightOptions(options; cache_radiation=false),
                     )
-                    reference = run_light(uncached, turtle, fluxes; step_duration_seconds=600.0)
+                    reference = ArchimedLight._run_light_prescribed(uncached, turtle, fluxes; step_duration_seconds=600.0)
                     S.compare_steps(actual, reference)
                 end
             end
@@ -153,7 +153,7 @@ end
     end
 end
 
-@testitem "run_light with a turtle and fluxes summarizes the sky and copies its inputs" tags = [:fast, :run_light_turtle] setup = [FixedDiffuseCacheSupport, RunLightTurtleSupport] begin
+@testitem "The internal prescribed sky solver summarizes the sky and copies its inputs" tags = [:fast, :run_light_turtle] setup = [FixedDiffuseCacheSupport, RunLightTurtleSupport] begin
     using ArchimedLight
     S = FixedDiffuseCacheSupport
     R = RunLightTurtleSupport
@@ -165,7 +165,7 @@ end
     for rotation in (0.0, 30.0, -115.0)
         options = S.options(; scene_rotation_deg=rotation)
         turtle, fluxes = R.turtle_and_fluxes(options, sky)
-        step = run_light(LightSimulation(scene, models; options), turtle, fluxes;
+        step = ArchimedLight._run_light_prescribed(LightSimulation(scene, models; options), turtle, fluxes;
             step_duration_seconds=600.0)
         @test step.sky.sun_azimuth_deg ≈ sky.sun_azimuth_deg atol = 1e-9
         @test step.sky.sun_elevation_deg ≈ sky.sun_elevation_deg atol = 1e-9
@@ -179,7 +179,7 @@ end
     # Without a sun sector the direct beam cannot be told apart from the sky.
     options = S.options(; all_in_turtle=true)
     turtle, fluxes = R.turtle_and_fluxes(options, sky)
-    step = run_light(LightSimulation(scene, models; options), turtle, fluxes;
+    step = ArchimedLight._run_light_prescribed(LightSimulation(scene, models; options), turtle, fluxes;
         step_duration_seconds=600.0)
     @test isnan(step.sky.sun_azimuth_deg) && isnan(step.sky.sun_elevation_deg)
     @test step.sky.direct_fraction == 0.0 && step.sky.diffuse_fraction == 1.0
@@ -195,7 +195,7 @@ end
     next_sky = SkyState(250.0, 30.0, 200.0, 150.0, 0.7, 0.3)
     turtle, fluxes = R.turtle_and_fluxes(options, sky)
     next_turtle, next_fluxes = R.turtle_and_fluxes(options, next_sky)
-    first_step = run_light(sim, turtle, fluxes; step_duration_seconds=600.0)
+    first_step = ArchimedLight._run_light_prescribed(sim, turtle, fluxes; step_duration_seconds=600.0)
     @test first_step.turtle.sectors !== turtle.sectors
     @test first_step.fluxes.par !== fluxes.par
     turtle.sectors[end] = next_turtle.sectors[end]
@@ -203,13 +203,13 @@ end
     # The result itself must not own the sector vector used for the sun slot.
     @test first_step.turtle.sectors !== only(values(sim.cache.entries)).turtle.sectors
     first_step.turtle.sectors[end] = next_turtle.sectors[end]
-    actual = run_light(sim, next_turtle, next_fluxes; step_duration_seconds=600.0)
-    expected = run_light(LightSimulation(scene, models; options), next_turtle, next_fluxes;
+    actual = ArchimedLight._run_light_prescribed(sim, next_turtle, next_fluxes; step_duration_seconds=600.0)
+    expected = ArchimedLight._run_light_prescribed(LightSimulation(scene, models; options), next_turtle, next_fluxes;
         step_duration_seconds=600.0)
     S.compare_steps(actual, expected)
 end
 
-@testitem "run_light with a turtle and fluxes reproduces the SkyState route for emitters, a memory cap and other turtles" tags = [:fast, :run_light_turtle] setup = [FixedDiffuseCacheSupport, RunLightTurtleSupport] begin
+@testitem "The internal prescribed sky solver reproduces the SkyState route for emitters, a memory cap and other turtles" tags = [:fast, :run_light_turtle] setup = [FixedDiffuseCacheSupport, RunLightTurtleSupport] begin
     using ArchimedLight
     S = FixedDiffuseCacheSupport
     R = RunLightTurtleSupport
@@ -239,7 +239,7 @@ end
             for sky in S.transition_skies()
                 expected = run_light(sim_sky, sky; step_duration_seconds=600.0)
                 turtle, fluxes = R.turtle_and_fluxes(case.options, sky)
-                actual = run_light(sim_turtle, turtle, fluxes; step_duration_seconds=600.0)
+                actual = ArchimedLight._run_light_prescribed(sim_turtle, turtle, fluxes; step_duration_seconds=600.0)
                 @test R.identical_steps(actual, expected)
                 if case.label == "emitter"
                     @test R.identical(actual.budget.emitter_escaped_energy_per_band,
@@ -276,7 +276,7 @@ end
                             cache_pixel_table=false, all_in_turtle=false)
         sim = LightSimulation(scene, models; options, interception_backend=backend)
         for y in (0.6, -0.6)
-            step = run_light(sim, grid(y), fluxes; step_duration_seconds=600., light_vector_nodes=(:Bud,))
+            step = ArchimedLight._run_light_prescribed(sim, grid(y), fluxes; step_duration_seconds=600., light_vector_nodes=(:Bud,))
             @test step.light_vector[1] ≈ [0.24, 0.5 * y, 0.78] atol=1e-5
             @test step.directional_par_power[1] ≈ 100.0 rtol=2e-5
             @test step.sky_fraction[1] ≈ 2 * (0.75 + 0.25 * 0.6) atol=2e-6
@@ -287,15 +287,15 @@ end
         elseif cached
             @test length(sim.cache.entries) == 1
             # Distinct fixed weights must not alias even below 12 decimal places.
-            run_light(sim, grid(-0.6, nextfloat(0.75)), fluxes; step_duration_seconds=600.)
+            ArchimedLight._run_light_prescribed(sim, grid(-0.6, nextfloat(0.75)), fluxes; step_duration_seconds=600.)
             @test length(sim.cache.entries) == 2
         end
-        off = run_light(sim, grid(-0.6), fluxes; step_duration_seconds=600.)
+        off = ArchimedLight._run_light_prescribed(sim, grid(-0.6), fluxes; step_duration_seconds=600.)
         @test off.light_vector === off.directional_par_power === nothing
     end
 end
 
-@testitem "run_light with a turtle and fluxes rejects invalid inputs" tags = [:fast, :run_light_turtle] setup = [FixedDiffuseCacheSupport, RunLightTurtleSupport] begin
+@testitem "The internal prescribed sky solver rejects invalid inputs" tags = [:fast, :run_light_turtle] setup = [FixedDiffuseCacheSupport, RunLightTurtleSupport] begin
     using ArchimedLight
     S = FixedDiffuseCacheSupport
     R = RunLightTurtleSupport
@@ -311,12 +311,13 @@ end
     TG = ArchimedLight.TurtleGrid
     DF = ArchimedLight.DirectionalFluxes
     with_sector(i, sector) = TG([j == i ? sector : s for (j, s) in enumerate(sectors)])
-    run_step(t, f=fluxes) = run_light(sim, t, f; step_duration_seconds=600.0)
+    run_step(t, f=fluxes) = ArchimedLight._run_light_prescribed(sim, t, f; step_duration_seconds=600.0)
 
+    @test !applicable(run_light, sim, turtle, fluxes)
     # The inputs as built pass.
     @test run_step(turtle) isa LightStepResult
 
-    @test_throws ArgumentError run_light(sim, turtle, fluxes)
+    @test_throws ArgumentError ArchimedLight._run_light_prescribed(sim, turtle, fluxes)
     @test_throws ArgumentError run_step(TG(TS[]), DF(Int[], Float64[], Float64[]))
     @test_throws ArgumentError run_step(turtle, DF(fluxes.sector_ids[1:end-1], fluxes.par[1:end-1], fluxes.nir[1:end-1]))
     @test_throws ArgumentError run_step(turtle, DF(fluxes.sector_ids, fluxes.par, fluxes.nir[1:end-1]))
@@ -329,7 +330,7 @@ end
     @test_throws ArgumentError run_step(with_sector(1, TS(1, s1.direction, s1.weight, :sun)))
     # A sun sector needs the reserved cache slot of all_in_turtle=false.
     sim_all = LightSimulation(scene, models; options=S.options(; all_in_turtle=true))
-    @test_throws ArgumentError run_light(sim_all, turtle, fluxes; step_duration_seconds=600.0)
+    @test_throws ArgumentError ArchimedLight._run_light_prescribed(sim_all, turtle, fluxes; step_duration_seconds=600.0)
     @test_throws ArgumentError run_step(with_sector(1, TS(1, s1.direction, s1.weight, :emitter)))
     # Directions: unit length, upward, three components.
     @test_throws ArgumentError run_step(with_sector(1, TS(1, 2.0 .* s1.direction, s1.weight, :sky)))

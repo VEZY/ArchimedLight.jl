@@ -21,11 +21,10 @@
   60,000 faces, subject to a projected grid and memory check. The CPU
   remains the default. Reuse coordinate buffers for each finite projection
   and skip the redundant upload of world coordinates.
-- Run a light step from a sky that is already discretized into a turtle and its
-  directional fluxes with `run_light(sim, turtle, fluxes; step_duration_seconds)`,
-  so that sky models other than `compute_sky` can use the simulation's
-  radiation cache. With the turtle and fluxes that `run_light(sim, sky)` builds
-  itself, both give the same light budget.
+- Pass a SkyDomes `DiscreteSky` with named PAR and NIR bands to
+  `run_light(sim, sky; step_duration_seconds)` to reuse fixed sky responses
+  as the sun moves. This requires SkyDomes with `waveband_names` support.
+  Supply horizontal irradiances in W m⁻².
 
 ### Changed
 

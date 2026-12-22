@@ -450,8 +450,7 @@ function _geographic_direction(direction, options::LightOptions)
     StaticArrays.SVector{3,Float64}(c * x - s * y, s * x + c * y, z)
 end
 
-# `SkyState` summarizing a turtle and its fluxes, for results of
-# `run_light(sim, turtle, fluxes)`, which have no `SkyState` of their own. PAR and
+# Summarize prescribed sectors, which have no SkyState of their own. PAR and
 # NIR irradiance are the summed horizontal fluxes. The direct fraction is the sun
 # sector's share of the shortwave flux, and the sun position is the sun sector's
 # direction, rotated back to geographic coordinates. Without a sun sector the
