@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.4.0
 
 ### Added
 
@@ -51,11 +51,17 @@
 
 ### Fixed
 
+- Match the CPU pixel boundaries in the CUDA rasterizer. Round the
+  projected displacement and the edge interpolation before adding their
+  offsets. This keeps hit counts consistent at pixel boundaries.
+
 - Break equal-depth ties in the original face order on the GPU, including
   meshes that interleave faces from different components. Count sky pixels
   as integers before scaling to retain contributions beyond 2^24 hits.
 
 ### Dependencies
+
+- Support SkyDomes 1.1 as an optional dependency for diffuse sky models.
 
 - Add optional extensions for Metal 1.10.3 or later in the 1.x series and
   CUDA 5 or 6. CPU simulations require neither vendor package.
