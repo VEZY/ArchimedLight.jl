@@ -429,6 +429,24 @@ series = run_light(sim, skies; step_duration_seconds=[900.0, 1800.0, 900.0])
 The result order matches `skies`, and the prepared scene and radiation cache
 are reused throughout the series.
 
+A sky can also be given already discretized: a `TurtleGrid` of directions and
+the `DirectionalFluxes` of each direction. This is how a sky model other than
+`compute_sky` enters a simulation while still using its radiation cache. The
+turtle follows the layout of `ArchimedLight.build_turtle`: sector `i` has id
+`i`, the `:sky` sectors' weights are solid-angle shares adding up to 1, and an
+optional `:sun` sector comes last. Fluxes are irradiance on a horizontal plane
+in `W m^-2`. This block is schematic and builds the inputs from a sky state,
+which gives the same result as `run_light(sim, sky; ...)`:
+
+```julia
+turtle = ArchimedLight.build_turtle(options, sky)
+fluxes = ArchimedLight.compute_directional_fluxes(sky, turtle, options)
+step = run_light(sim, turtle, fluxes; step_duration_seconds=1800.0)
+```
+
+Steps that keep the same sky sectors reuse their cached responses; only the sun
+sector is recomputed when it moves.
+
 The low-level cache functions are still available for advanced work, but their
 cache object layout is internal. This block is schematic and uses placeholders:
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Run a light step from a sky that is already discretized into a turtle and its
+  directional fluxes with `run_light(sim, turtle, fluxes; step_duration_seconds)`,
+  so that sky models other than `compute_sky` can use the simulation's
+  radiation cache. With the turtle and fluxes that `run_light(sim, sky)` builds
+  itself, both give the same light budget.
+
 ## v0.3.0
 
 ### Added
