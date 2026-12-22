@@ -79,6 +79,46 @@ end
 update_scene!(sim, new_scene)
 ```
 
+## Choosing a diffuse sky model
+
+To compare diffuse sky distributions on the same scene, install SkyDomes 1.1
+or later in your project and load it alongside ArchimedLight. This example
+uses the bundled coffee scene and a 1 cm pixel size.
+
+```julia
+using ArchimedLight
+import SkyDomes
+
+config = joinpath(pkgdir(ArchimedLight), "example_2", "config.yml")
+sim, meteo = read_simulation(config; sky_model=SkyDomes.StandardSky())
+update_options!(sim, LightOptions(sim.options; pixel_size=0.01))
+step = run_light(sim, first(meteo))
+sum(step.fluxes.par)  # horizontal PAR in W m⁻²
+```
+
+For an in-memory scene, pass `sky_model` to
+`LightSimulation(scene, models; sky_model=SkyDomes.UniformSky())`.
+Omit it to use the built-in ARCHIMED model without installing SkyDomes.
+
+| Choice from SkyDomes | Distribution of diffuse radiation |
+|---|---|
+| `UniformSky()` | Constant radiance. Horizontal irradiance decreases towards the horizon. |
+| `StandardSky()` | Overcast sky, brighter towards the zenith. |
+| `CIE(type=12, θₛ=35.0, Φₛ=80.0)` | A fixed CIE distribution with the specified solar zenith and azimuth in degrees. |
+| `ArchimedSky` | Follows the sun and diffuse fraction at every weather substep or supplied `SkyState`. |
+
+As in SkyDomes, an **instance** keeps its parameters. In particular,
+`ArchimedSky()` fixes the diffuse fraction used to shape the sky at 1.
+Use the **type** `ArchimedSky` for a changing sky. The direct beam always
+follows the sun supplied by ArchimedLight.
+
+The extension only changes how the diffuse part of each band is distributed.
+ArchimedLight still determines the direct and diffuse totals, solar path,
+units, scene rotation and time integration. Fixed distributions are computed
+once and refreshed by `update_options!`. The model applies to weather and
+`SkyState` inputs for triangle scenes. The supported turtle sizes are 1, 6,
+16, 46, 136 and 406, with `java_logged_turtle_dirs=false`.
+
 ## Input Loading
 
 Use these when your workflow starts from files or existing tables. The names in

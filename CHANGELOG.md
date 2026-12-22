@@ -4,6 +4,9 @@
 
 ### Added
 
+- Choose a diffuse sky model from SkyDomes with the optional `sky_model`
+  keyword on `LightSimulation` or `read_simulation`. Weather and `SkyState`
+  inputs keep the same direct radiation, band totals and time integration.
 - Select metrics by organ type for component tables and CSV exports. In
   PlantSimEngine, route different sets of variables to different organs
   using an explicit `ArchimedLightModel` output schema and `OutputTo`.
