@@ -405,17 +405,11 @@ function _turtle_cache_key(turtle::TurtleGrid, options::LightOptions)
     h = hash((n_fixed, options.pixel_size, options.area_ratio))
     for s in turtle.sectors
         s.source == :sun && continue
+        # Caller-defined grids can differ even below a pixel. Exact keys
+        # also keep distinct solid-angle weights out of each other's cache.
         d = s.direction
-        h = hash(
-            (
-                round(d[1], digits=8),
-                round(d[2], digits=8),
-                round(d[3], digits=8),
-                round(s.weight, digits=12),
-                s.source,
-            ),
-            h,
-        )
+        direction = d isa StaticArrays.SVector{3,Float64} ? d : StaticArrays.SVector{3,Float64}(d)
+        h = hash((Tuple(direction), s.weight, s.source), h)
     end
     h
 end
@@ -3015,10 +3009,7 @@ function _update_sun_response!(
     unchanged = old_sun === nothing ? new_sun === nothing :
                 new_sun !== nothing &&
                 entry.turtle.sectors[old_sun].direction == turtle.sectors[new_sun].direction
-    if unchanged
-        entry.turtle = turtle
-        return false
-    end
+    unchanged && return false
 
     responses = entry.responses_cache
     geometry = responses.prepared.geometry
@@ -3052,7 +3043,15 @@ function _update_sun_response!(
     entry.nir_iterations_per_sector[slot] = 0
     entry.par_converged_per_sector[slot] = true
     entry.nir_converged_per_sector[slot] = true
-    entry.turtle = turtle
+    # The result exposes a mutable sector vector. Keep the cached grid
+    # private so an edit to a past result cannot mask a moving sun. Fixed
+    # sectors already belong to this entry. Only sunrise and sunset change
+    # the number of sectors used by the memory accounting below.
+    if old_sun === nothing || new_sun === nothing
+        entry.turtle = TurtleGrid(copy(turtle.sectors))
+    else
+        entry.turtle.sectors[old_sun] = turtle.sectors[new_sun]
+    end
     return true
 end
 
@@ -3072,11 +3071,16 @@ function _get_turtle_cache_entry!(
             # the turtle metadata from n sky sectors to n + 1 sectors. Measure
             # only those changes, rather than walking the fixed graph/cache on
             # every new sun position.
-            turtle_delta = if _uses_plain_cache_accounting(entry)
-                sizeof(turtle.sectors) - sizeof(old_turtle.sectors) +
-                _CACHE_TURTLE_SECTOR_BYTES * (length(turtle.sectors) - length(old_turtle.sectors))
+            # A caller's vector can have spare capacity. Measure the copy
+            # owned by the entry, and skip the walk for an in-place sun move.
+            current_turtle = entry.turtle
+            turtle_delta = if current_turtle === old_turtle
+                0
+            elseif _uses_plain_cache_accounting(entry)
+                sizeof(current_turtle.sectors) - sizeof(old_turtle.sectors) +
+                _CACHE_TURTLE_SECTOR_BYTES * (length(current_turtle.sectors) - length(old_turtle.sectors))
             else
-                Base.summarysize(turtle) - Base.summarysize(old_turtle)
+                Base.summarysize(current_turtle) - Base.summarysize(old_turtle)
             end
             released_bytes = (old_par_sun === nothing ? 0 : Base.summarysize(old_par_sun)) +
                              (old_nir_sun === nothing ? 0 : Base.summarysize(old_nir_sun))

@@ -192,6 +192,9 @@ end
     @test first_step.fluxes.par !== fluxes.par
     turtle.sectors[end] = next_turtle.sectors[end]
     fluxes.par .= 0.0
+    # The result itself must not own the sector vector used for the sun slot.
+    @test first_step.turtle.sectors !== only(values(sim.cache.entries)).turtle.sectors
+    first_step.turtle.sectors[end] = next_turtle.sectors[end]
     actual = run_light(sim, next_turtle, next_fluxes; step_duration_seconds=600.0)
     expected = run_light(LightSimulation(scene, models; options), next_turtle, next_fluxes;
         step_duration_seconds=600.0)
@@ -238,6 +241,22 @@ end
             end
             case.limit === nothing || @test sim_turtle.cache.mode == :topology_fallback
         end
+    end
+end
+
+@testitem "Fixed sky sectors keep distinct cache entries at full precision" tags = [:fast, :run_light_turtle] setup = [FixedDiffuseCacheSupport] begin
+    using ArchimedLight
+    S = FixedDiffuseCacheSupport
+    AL = ArchimedLight
+    sim = LightSimulation(S.scene(), S.models(); options=S.options(; scattering=false))
+    grid(w, y) = AL.TurtleGrid([
+        AL.TurtleSector(1, (0.0, 0.0, 1.0), w, :sky),
+        AL.TurtleSector(2, (0.8, y, 0.6), 1.0 - w, :sky),
+    ])
+    fluxes = AL.DirectionalFluxes([1, 2], [20.0, 30.0], [100.0, 7.0])
+    for (w, y, n) in ((0.75, 0.0, 1), (nextfloat(0.75), 0.0, 2), (0.75, 1e-9, 3), (0.75, 0.0, 3))
+        run_light(sim, grid(w, y), fluxes; step_duration_seconds=600.0)
+        @test length(sim.cache.entries) == n
     end
 end
 
