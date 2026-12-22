@@ -406,11 +406,11 @@ For normal scientific runs, these options are usually left enabled. Turning them
 
 ### `java_logged_turtle_dirs`
 
-Compatibility/debug option for Java-style turtle direction logging.
-
-This parameter is there for parity rather than for modeling. In principle, two turtle constructions can be mathematically "the same" while still differing slightly because of ordering, logging history, or Float32-level implementation details. Those small differences matter when the goal is to reproduce historical Java results as closely as possible.
-
-When `java_logged_turtle_dirs` is enabled, `build_turtle` uses the compatibility path based on Java-style directions. That can be useful during fixture matching or debugging old workflows, but it should not be treated as a scientific calibration parameter. For ordinary use, the default behavior is usually the right choice.
+Leave this option at its default, `false`, for standard simulations and when
+using a SkyDomes model. Set it to `true` to reproduce legacy ARCHIMED Java
+directions. The six-sector grid uses logged vectors. Larger grids reproduce
+the Java construction in single precision. SkyDomes requires the standard
+directions and raises an error if this option is enabled.
 
 ### `meteo_range`
 

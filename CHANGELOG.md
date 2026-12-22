@@ -51,6 +51,8 @@
 
 ### Fixed
 
+- Respect `java_logged_turtle_dirs` in YAML configurations. SkyDomes rejects
+  the legacy Java directions whether configured in Julia or YAML.
 - Match the CPU pixel boundaries in the CUDA rasterizer. Round the
   projected displacement and the edge interpolation before adding their
   offsets. This keeps hit counts consistent at pixel boundaries.

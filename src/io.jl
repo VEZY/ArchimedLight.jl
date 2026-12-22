@@ -308,6 +308,7 @@ function read_options(path::AbstractString)
         ),
         nir_interception=_as_bool(get(raw, "nir_interception", true), true),
         nir_scattering=_as_bool(get(raw, "nir_scattering", true), true),
+        java_logged_turtle_dirs=_as_bool(get(raw, "java_logged_turtle_dirs", false), false),
         meteo_range=begin
             v = get(raw, "meteo_range", nothing)
             v === nothing ? nothing : strip(string(v))
