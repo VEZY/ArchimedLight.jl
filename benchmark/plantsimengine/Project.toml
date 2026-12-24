@@ -8,7 +8,7 @@ PlantSimEngine = "9a576370-710b-4269-adf9-4f603a9c6423"
 
 [compat]
 PlantGeom = "0.21"
-PlantSimEngine = "0.15"
+PlantSimEngine = "0.15, 0.16"
 
 [sources]
 ArchimedLight = {path = "../.."}

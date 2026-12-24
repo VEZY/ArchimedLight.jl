@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Support PlantSimEngine 0.16 alongside 0.15 in the optional extension, tests
+  and coupling benchmarks.
+
 ## v0.4.0
 
 ### Added
