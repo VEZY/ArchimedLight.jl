@@ -146,7 +146,7 @@ jobs:
                 if info.name == "PlantGeom"
                     @assert v"0.21" <= info.version < v"0.22"
                 else
-                    @assert info.version == v"0.15.0"
+                    @assert v"0.15" <= info.version < v"0.17"
                 end
                 @assert !info.is_tracking_path && !info.is_tracking_repo
                 @info "Registered media dependency" name=info.name version=info.version source=info.source

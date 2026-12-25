@@ -38,5 +38,5 @@ ArchimedLight = {path = ".."}
 [compat]
 PlantGeom = "0.21"
 PlantMeteo = "0.9"
-PlantSimEngine = "0.15"
+PlantSimEngine = "0.15, 0.16"
 SkyDomes = "1.1"
