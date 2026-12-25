@@ -1,11 +1,20 @@
 # Changelog
 
-## Unreleased
+## v0.4.1
 
 ### Changed
 
 - Support PlantSimEngine 0.16 alongside 0.15 in the optional extension, tests
   and coupling benchmarks.
+- Support MultiScaleTreeGraph 0.17 alongside 0.16. To use 0.17, choose
+  PlantGeom 0.21.2 or a compatible later release. If you also use the
+  PlantSimEngine extension, choose PlantSimEngine 0.16.
+
+### Fixed
+
+- Run benchmarks on pull requests again. Compare the base and head commits
+  with the same benchmark script. Publish results from forks separately
+  and keep Dependabot results in the job summary.
 
 ## v0.4.0
 
