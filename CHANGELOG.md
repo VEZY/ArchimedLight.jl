@@ -1,12 +1,16 @@
 # Changelog
 
-## Unreleased
+## v0.4.2
 
 ### Changed
 
 - Reuse CPU sky projections for `sky_fraction` within a time step, even with
   `cache_radiation=false`. Transmitting surfaces and one-sided ground keep
   their distinct longwave visibility calculation.
+- Reuse GPU scene data when a projected image needs more space. For finite
+  scenes, size the pixel and tile buffers for the remaining sky directions
+  at the first resize. This avoids rebuilding the scene for each larger
+  projection.
 
 ### Fixed
 
