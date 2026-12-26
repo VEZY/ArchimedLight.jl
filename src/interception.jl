@@ -1910,6 +1910,15 @@ function _projection_scene_key(vertices, faces, face2node, plotbox, options::Lig
     h = _stable_mix_i64(h, length(faces))
     h = _stable_mix_i64(h, length(face2node))
     h = _stable_mix_u64(h, _cfg_toricity(options) ? UInt64(1) : UInt64(0))
+    # The debug edit is applied before serialization. Even a normal run
+    # needs a fresh key because an older table may already contain the edit.
+    drop = _cfg_debug_drop_leading_hit(options)
+    h = _stable_mix_u64(h, UInt64(drop !== nothing))
+    if drop !== nothing
+        h = _stable_mix_i64(h, drop.node_id)
+        h = _stable_mix_i64(h, drop.x)
+        h = _stable_mix_i64(h, drop.y)
+    end
     if !options.toricity
         # Invalidate historical clipped-ground tables, and distinguish nominal
         # pitches even when they produce the same fitted physical plotbox.
@@ -5696,11 +5705,13 @@ function _compute_first_order(
     options::LightOptions,
     ;
     directional=nothing,
+    sky_sum=nothing,
     emitter_band_par::Union{Nothing,AbstractString}="PAR",
     emitter_band_nir::Union{Nothing,AbstractString}="NIR",
 )
     geometry = prepared.geometry
     opaque_ground = _prepared_opaque_ground_context(prepared)
+    sky_scratch = sky_sum === nothing ? nothing : _sky_area_scratch(prepared, opaque_ground)
 
     projected_area_per_node = zeros(Float64, length(geometry.node_ids))
     incident_power_par = zeros(Float64, length(geometry.node_ids))
@@ -5713,6 +5724,10 @@ function _compute_first_order(
         projection = _prepared_direction_projection(prepared, sector.direction, options)
         visible_area = _first_order_visible_area(prepared, projection,
             sector.direction, options, opaque_ground)
+        if sky_sum !== nothing
+            _accumulate_projected_sky!(sky_sum, sector, visible_area, projection,
+                prepared, options, sky_scratch)
+        end
         _accumulate_projection_hits!(hits_per_node, projection, geometry)
 
         par_flux = fluxes.par[k]

@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Reuse CPU sky projections for `sky_fraction` within a time step, even with
+  `cache_radiation=false`. Transmitting surfaces and one-sided ground keep
+  their distinct longwave visibility calculation.
+
+### Fixed
+
+- Separate disk pixel tables by `debug_drop_leading_hit` settings so that
+  debug edits cannot affect normal projections. With `cache_pixel_table=true`
+  existing disk tables are rebuilt on first use.
+
 ## v0.4.1
 
 ### Changed
