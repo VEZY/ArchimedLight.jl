@@ -427,22 +427,19 @@ function _build_sector_responses(
     scattering_scratch = options.scattering ? ScatteringStackScratch() : nothing
     opaque_ground = _prepared_opaque_ground_context(prepared)
     no_virtual_nodes = isempty(prepared.virtual_nodes)
-    # An opaque response with no one-sided ground filtering is already geometric.
-    sky_needs_opaque_reduction = options.include_sky_fraction &&
-        (opaque_ground !== nothing || _sky_has_transmitting_geometry(prepared))
-    sky_visible_sum = sky_needs_opaque_reduction ? zeros(Float64, length(geometry.node_ids)) : nothing
-    opaque_area = sky_needs_opaque_reduction ? similar(sky_visible_sum) : nothing
-    zero_transparency = sky_needs_opaque_reduction ? zeros(Float64, length(geometry.node_ids)) : nothing
+    # When the shortwave areas already describe geometric visibility, the
+    # cached path can recover the sky sum directly from the sector responses.
+    sky_scratch = options.include_sky_fraction ? _sky_area_scratch(prepared, opaque_ground) : nothing
+    sky_visible_sum = sky_scratch === nothing ? nothing : zeros(Float64, length(geometry.node_ids))
 
     for i in 1:n
         sector = turtle.sectors[i]
         projection = _prepared_direction_projection(prepared, sector.direction, options)
         sector_area = _first_order_visible_area(prepared, projection,
             sector.direction, options, opaque_ground)
-        if sky_visible_sum !== nothing && sector.source == :sky
-            _opaque_sky_area!(opaque_area, prepared, projection, options, zero_transparency;
-                stacks_sorted=opaque_ground === nothing)
-            _accumulate_scaled!(sky_visible_sum, opaque_area, _sky_sector_weight(sector))
+        if sky_visible_sum !== nothing
+            _accumulate_projected_sky!(sky_visible_sum, sector, sector_area,
+                projection, prepared, options, sky_scratch)
         end
         _store_sector_area_and_active_indices!(
             projected_area_by_sector,
@@ -589,6 +586,26 @@ function _opaque_sky_area!(area, prepared, projection, options, zero_transparenc
     geometry = prepared.geometry
     return _visible_area_from_projection_dense!(area, projection, options, geometry.plotbox,
         prepared.virtual_node_mask, zero_transparency, geometry, stacks_sorted)
+end
+
+# Longwave sky view treats all real surfaces as opaque and two-sided.
+# In the common case the first-order area already has those semantics.
+function _sky_area_scratch(prepared, opaque_ground)
+    opaque_ground === nothing && !_sky_has_transmitting_geometry(prepared) && return nothing
+    area = zeros(Float64, length(prepared.geometry.node_ids))
+    return (; area, zero_transparency=zero(area), stacks_sorted=opaque_ground === nothing)
+end
+
+function _accumulate_projected_sky!(sky_sum, sector, visible_area,
+    projection, prepared, options, scratch)
+    sector.source === :sky || return nothing
+    if scratch !== nothing
+        # Only the facet projection is sorted on the ground path.
+        visible_area = _opaque_sky_area!(scratch.area, prepared, projection, options,
+            scratch.zero_transparency; stacks_sorted=scratch.stacks_sorted)
+    end
+    _accumulate_scaled!(sky_sum, visible_area, _sky_sector_weight(sector))
+    return nothing
 end
 
 function _sky_fraction_by_node(scene, node_ids, visible_sum)
@@ -927,7 +944,8 @@ function _stream_first_order_with_scattering_topology(
     turtle::TurtleGrid,
     fluxes::DirectionalFluxes,
     options::LightOptions,
-    directional=nothing,
+    directional=nothing;
+    sky_sum=nothing,
 )
     geometry = prepared.geometry
     projected_area_per_node = zeros(Float64, length(geometry.node_ids))
@@ -941,6 +959,7 @@ function _stream_first_order_with_scattering_topology(
     scattering_weighted_hits_by_node = zeros(Float64, length(geometry.node_ids))
     scattering_scratch = ScatteringStackScratch()
     opaque_ground = _opaque_ground_context(geometry, models)
+    sky_scratch = sky_sum === nothing ? nothing : _sky_area_scratch(prepared, opaque_ground)
     no_virtual_nodes = isempty(prepared.virtual_nodes)
     emitter_sector_fraction = _lambertian_sector_fractions(turtle)
     emitter_received_fraction =
@@ -955,6 +974,10 @@ function _stream_first_order_with_scattering_topology(
         visible_area = _first_order_visible_area(prepared, projection,
             sector.direction, options, opaque_ground)
 
+        if sky_sum !== nothing
+            _accumulate_projected_sky!(sky_sum, sector, visible_area, projection,
+                prepared, options, sky_scratch)
+        end
         _accumulate_projection_hits!(hits_per_node, projection, geometry)
 
         par_flux = fluxes.par[k]
@@ -3637,8 +3660,9 @@ end
     sky_sum = nothing
     if ib isa RasterCPUBackend && options.scattering && isempty(extra_irr)
         prepared === nothing && (prepared = _prepare_interception_data(scene, models, options; include_budget_maps=true))
+        sky_sum = options.include_sky_fraction ? zeros(Float64, length(prepared.geometry.node_ids)) : nothing
         first, scattering_topology =
-            _stream_first_order_with_scattering_topology(prepared, scene, models, turtle, fluxes, options, directional)
+            _stream_first_order_with_scattering_topology(prepared, scene, models, turtle, fluxes, options, directional; sky_sum)
     elseif ib isa RasterCPUBackend && (options.scattering || !isempty(extra_irr))
         prepared === nothing && (prepared = _prepare_interception_data(scene, models, options; include_budget_maps=true))
         responses_cache = _build_sector_responses(prepared, scene, models, turtle, options)
@@ -3678,7 +3702,8 @@ end
     elseif ib isa RasterCPUBackend
         # The simulation already prepared the CPU scene. Reuse it for both
         # variants so requesting directions changes only the accumulation.
-        first = _compute_first_order(prepared, turtle, fluxes, options; directional)
+        sky_sum = options.include_sky_fraction ? zeros(Float64, length(prepared.geometry.node_ids)) : nothing
+        first = _compute_first_order(prepared, turtle, fluxes, options; directional, sky_sum)
     else
         first = compute_first_order(scene, models, turtle, fluxes, options; backend=ib)
     end

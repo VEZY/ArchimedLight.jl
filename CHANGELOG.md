@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Reuse CPU sky projections for `sky_fraction` within a time step, even with
+  `cache_radiation=false`. Transmitting surfaces and one-sided ground keep
+  their distinct longwave visibility calculation.
+
 ## v0.4.1
 
 ### Changed

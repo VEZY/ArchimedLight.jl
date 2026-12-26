@@ -310,7 +310,18 @@ outdated geometry. In this case, rebuild the scene geometry and pass it to
 vertices or attributes can leave both checks unchanged. Explicitly refresh
 the geometry and use `update_scene!` after such edits.
 
-The main effect is therefore still on runtime, not on physics, but the optimization is now stronger than a simple first-order shortcut. It is especially useful for long series on an unchanged scene and for manual simulation loops where you run a few steps, pause, inspect or grow the scene, and then explicitly rebuild the cache when geometry or optics change.
+With PlantSimEngine, set `cache_radiation=true` in the `LightOptions` passed to
+`LightSimulation`. Keep that simulation in the scene's `ArchimedLightModel`
+across weather rows. For example, with a multi-row environment, use
+`sim = run!(model; steps=1)` and `continue!(sim)` for the next row. Rebuilding
+the light simulation for each row discards the cache. Inspect
+`cache_summary(light)` on the original `LightSimulation` to see the number of
+cached directions (`cached_sector_count`) and the estimated size of the
+retained entries (`resident_bytes`).
+
+With scattering, the solver can reach its stopping criterion at different
+iterations for unit directional responses and for the combined flux. Compare
+cached and uncached results using tolerances appropriate for your model.
 
 Large scenes are handled with a tiered policy. If the full-response cache is small enough, it stays in memory. If not, the runtime falls back to a bounded partial cache, and if even that is not appropriate it falls back to the prepared topology path instead of allocating an unbounded cache.
 
@@ -328,6 +339,12 @@ The same applies if `sky_fraction: true` appears in `opf_variables`, including
 when `opf_variables` reuses the same YAML anchor as `component_variables`.
 
 This output is useful for coupled models such as PlantBiophysics that need a sky-view fraction on each MTG object. When requested, `read_options` sets `LightOptions.include_sky_fraction=true`, and `attach_light_step!` / `attach_light_series!` can export it back to the MTG with `fields=[:sky_fraction]`.
+
+The CPU raster solver reuses the sky projections from the current light
+calculation even when `cache_radiation=false`. For shortwave transmission
+or one-sided ground it computes geometric visibility from the same
+intersections, treating real surfaces as opaque on both sides. The explicit
+sun direction contributes no weight to the sky view.
 
 See [Longwave sky-view factor](outputs.md#longwave-sky-view-factor) for the two-face convention, raw turtle quadrature, and export behavior.
 

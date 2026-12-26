@@ -5696,11 +5696,13 @@ function _compute_first_order(
     options::LightOptions,
     ;
     directional=nothing,
+    sky_sum=nothing,
     emitter_band_par::Union{Nothing,AbstractString}="PAR",
     emitter_band_nir::Union{Nothing,AbstractString}="NIR",
 )
     geometry = prepared.geometry
     opaque_ground = _prepared_opaque_ground_context(prepared)
+    sky_scratch = sky_sum === nothing ? nothing : _sky_area_scratch(prepared, opaque_ground)
 
     projected_area_per_node = zeros(Float64, length(geometry.node_ids))
     incident_power_par = zeros(Float64, length(geometry.node_ids))
@@ -5713,6 +5715,10 @@ function _compute_first_order(
         projection = _prepared_direction_projection(prepared, sector.direction, options)
         visible_area = _first_order_visible_area(prepared, projection,
             sector.direction, options, opaque_ground)
+        if sky_sum !== nothing
+            _accumulate_projected_sky!(sky_sum, sector, visible_area, projection,
+                prepared, options, sky_scratch)
+        end
         _accumulate_projection_hits!(hits_per_node, projection, geometry)
 
         par_flux = fluxes.par[k]
