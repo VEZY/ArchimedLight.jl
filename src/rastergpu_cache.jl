@@ -43,6 +43,7 @@ function _rastergpu_sector_responses(
     for (i, sector) in pairs(turtle.sectors)
         weight = counts === nothing ? 0.0 : _scattering_direction_weight(sector)
         _rastergpu_project_direction!(data, sector.direction, options;
+            remaining_sectors=Iterators.drop(turtle.sectors, i),
             accumulate_dense_edges=weight > 0.0, sky_area=sector.source === :sky ? sky_buffer : nothing)
         sector_hits = _rastergpu_host_values!(data.node_counts_host, data.node_counts_dev)
         @inbounds for j in eachindex(hits)

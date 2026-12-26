@@ -1734,10 +1734,12 @@ function _pair_counts_from_rastergpu_projections(
     options::LightOptions,
 )
     out = _RasterGPUScatteringCounts(data)
-    for sector in turtle.sectors
+    for (i, sector) in pairs(turtle.sectors)
         weight = _scattering_direction_weight(sector)
         weight > 0.0 || continue
-        _rastergpu_project_direction!(data, sector.direction, options; accumulate_dense_edges=true)
+        remaining = Iterators.filter(s -> _scattering_direction_weight(s) > 0.0, Iterators.drop(turtle.sectors, i))
+        _rastergpu_project_direction!(data, sector.direction, options;
+            accumulate_dense_edges=true, remaining_sectors=remaining)
         hits = _rastergpu_host_values!(data.node_counts_host, data.node_counts_dev)
         _accumulate_rastergpu_scattering!(out, data, hits, weight)
     end

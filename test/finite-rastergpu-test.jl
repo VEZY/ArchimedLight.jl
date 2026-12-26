@@ -36,6 +36,24 @@ end
     @test staging_bytes(1024) <= small + 16 * 1024
 end
 
+@testitem "Area reduction allocations scale with component count" tags=[:fast, :core] setup=[HelperModule] begin
+    AL = ArchimedLight
+    function area_bytes(n)
+        scene = HelperModule._synthetic_horizontal_scene(
+            fill((x0=0.0, x1=1.0, y0=0.0, y1=1.0, z=0.0), n))
+        fill!(scene.face2node, 1)
+        geometry = AL._scene_geometry_for_interception(
+            scene, HelperModule._default_synthetic_models(), AL.LightOptions())
+        @test geometry.node_ids == [1]
+        @test AL._interception_area_per_node_from_geometry(geometry)[1] == n
+        minimum(1:3) do _
+            @allocated AL._interception_area_per_node_from_geometry(geometry)
+        end
+    end
+    small = area_bytes(1)
+    @test area_bytes(1024) <= small + 16 * 1024
+end
+
 @testitem "Finite native raster reuses direction canvases without stale pixels" tags=[:fast, :synthetic, :raster_gpu, :finite_projection] setup=[HelperModule] begin
     import KernelAbstractions
     using StaticArrays: SVector
@@ -60,6 +78,24 @@ end
         data = AL._rastergpu_scene_data(prepared, config)
         @test length(data.counts_dev) == data.active_plotbox.nx * data.active_plotbox.ny
         capacities = (length(data.counts_dev), length(data.tile_counts_dev))
+        original_counts = data.counts_dev
+        original_tiles = data.tile_counts_dev
+        @test_throws "tile_faces_dev" AL._rastergpu_grow_direction_buffers!(data, (nx=typemax(Int) ÷ 4, ny=1))
+        @test data.counts_dev === original_counts
+        @test data.tile_counts_dev === original_tiles
+        overflow_flag = data.overflow_dev
+        tile_overflow_flag = data.tile_overflow_dev
+        # A moderate tilt triggers growth. Reserve for the more oblique
+        # sector too, while preserving the vertices for the moderate tilt.
+        later = [AL.TurtleSector(2, directions[2], 1.0, :sky)]
+        expected = AL._perpendicular_projection_frame!(prepared.geometry.projection_workspace,
+            original_vertices, directions[3], options.pixel_size)
+        expected_vertices = copy(expected.vertices)
+        AL._rastergpu_direction_inputs!(data, directions[3], options, later)
+        @test data.active_plotbox == expected.plotbox
+        @test data.vertex_z_dev == Float32[v[3] for v in expected_vertices]
+        reserved_counts, reserved_tiles = data.counts_dev, data.tile_counts_dev
+        @test reserved_counts !== original_counts
         for direction in directions
             turtle = AL.TurtleGrid([AL.TurtleSector(1, direction, 1.0, :sun)])
             cpu = AL._compute_first_order(prepared, turtle, fluxes, options)
@@ -80,11 +116,27 @@ end
             @test isapprox(data.active_plotbox.pixel_area * data.projection_area_scale,
                 options.pixel_size^2; atol=1e-15)
         end
+        @test data.counts_dev === reserved_counts
+        @test data.tile_counts_dev === reserved_tiles
+        @test data.overflow_dev === overflow_flag
+        @test data.tile_overflow_dev === tile_overflow_flag
+        @test isempty(data.counts_host) && isempty(data.tile_counts_host)
+        @test isempty(data.nodes_host) && isempty(data.heights_host)
         # The elevated plate receives its complete analytic horizontal power,
         # even though the supplied world domain is smaller than the plate.
         @test isapprox(AL._compute_first_order_rastergpu(data,
             AL.TurtleGrid([AL.TurtleSector(1, directions[2], 1.0, :sun)]),
             fluxes, options).incident_power.par[2], 100.0; atol=2e-3)
+
+        # Simulate both overflow flags at the end of the enlarged buffers.
+        data.tile_overflow_dev[1] = 1
+        data.tile_counts_dev[end] = data.tile_face_capacity + 1
+        @test_throws "observed_max_tile_face_capacity" AL._rastergpu_throw_on_tile_overflow!(data)
+        data.overflow_dev[1] = 1
+        data.counts_dev[end] = data.max_hits_per_pixel + 1
+        @test_throws "observed_max_hits_per_pixel" AL._rastergpu_throw_on_overflow!(data)
+        @test length(data.counts_host) == length(data.counts_dev)
+        @test length(data.tile_counts_host) == length(data.tile_counts_dev)
     end
     scene.scene_xy_bounds = (-1000.0, -1000.0, 1000.0, 1000.0)
     options = AL.LightOptions(toricity=false, pixel_size=0.05, cache_pixel_table=false)
