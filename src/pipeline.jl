@@ -432,9 +432,10 @@ function _build_sector_responses(
     sky_scratch = options.include_sky_fraction ? _sky_area_scratch(prepared, opaque_ground) : nothing
     sky_visible_sum = sky_scratch === nothing ? nothing : zeros(Float64, length(geometry.node_ids))
 
+    hit_workspace = _raster_hit_workspace(prepared, options, opaque_ground)
     for i in 1:n
         sector = turtle.sectors[i]
-        projection = _prepared_direction_projection(prepared, sector.direction, options)
+        projection = _prepared_direction_projection(prepared, sector.direction, options, hit_workspace)
         sector_area = _first_order_visible_area(prepared, projection,
             sector.direction, options, opaque_ground)
         if sky_visible_sum !== nothing
@@ -969,8 +970,9 @@ function _stream_first_order_with_scattering_topology(
     emitter_escaped_fraction =
         isempty(prepared.emitter_nodes) ? nothing : Dict{Int,Float64}()
 
+    hit_workspace = _raster_hit_workspace(prepared, options, opaque_ground)
     for (k, sector) in enumerate(turtle.sectors)
-        projection = _prepared_direction_projection(prepared, sector.direction, options)
+        projection = _prepared_direction_projection(prepared, sector.direction, options, hit_workspace)
         visible_area = _first_order_visible_area(prepared, projection,
             sector.direction, options, opaque_ground)
 

@@ -860,7 +860,11 @@ Text from an ARCHIMED configuration file is converted to
 [`PixelHitStackPolicy`](@ref) by [`read_options`](@ref). The raster runtime does
 not interpret strings.
 
-`AutoPixelHitStack` keeps `SmallHitStack` for the validated sparse and
+With `AutoPixelHitStack`, finite CPU loops can reuse flat storage when
+each projection is consumed before computing the next direction. See
+`_raster_hit_workspace` for the conditions that allow reuse.
+
+For independent projections, `AutoPixelHitStack` keeps `SmallHitStack` for sparse and
 mid-density cases, but switches to the legacy `Vector{HitRecord}` storage when
 the plot raster is large enough that dense canopies are likely to spill
 `SmallHitStack` constantly. This favors large toric canopies like the bundled
@@ -953,12 +957,102 @@ end
     error("FlatPixelHitBuilder does not support upper-hit mode.")
 end
 
-function _finalize_flat_pixel_hits(builder::FlatPixelHitBuilder)
+# Streaming loops consume a direction completely before reusing its buffers.
+# A page maps 16 consecutive pixels to a contiguous range in the existing
+# flat pool. Bound the page directory to 4 MiB even for very low sun angles.
+const _HIT_PAGE_SIZE = 16
+const _MAX_PAGED_CELLS = _HIT_PAGE_SIZE * (4 * 1024^2 ÷ sizeof(FlatPoolInt))
+
+struct RasterHitWorkspace
+    pages::Vector{FlatPoolInt}
+    sparse_slots::Dict{Int,Int}
+    builder::FlatPixelHitBuilder
+    hits::FlatPixelHits
+end
+
+function _raster_hit_workspace(prepared, options, opaque_ground)
+    if options.toricity || prepared.upper_hit || prepared.cache_ctx !== nothing ||
+       options.pixel_hit_stack_mode != AutoPixelHitStack || options.debug_drop_leading_hit !== nothing ||
+       opaque_ground !== nothing || !isempty(prepared.emitter_nodes) ||
+       length(prepared.geometry.node_ids) > typemax(FlatPoolInt)
+        return nothing
+    end
+    builder = FlatPixelHitBuilder(0)
+    hits = FlatPixelHits(Int[], builder.counts, builder.occupied, BitVector(), Float32[], FlatPoolInt[])
+    return RasterHitWorkspace(FlatPoolInt[], Dict{Int,Int}(), builder, hits)
+end
+
+function _reset_hits!(work::RasterHitWorkspace, cells)
+    # For larger grids, map only touched pixels to slots and keep using
+    # the same flat buffers. An empty page directory selects this mode.
+    empty!(work.sparse_slots)
+    pages = cells <= _MAX_PAGED_CELLS ? cld(cells, _HIT_PAGE_SIZE) : 0
+    fill!(resize!(work.pages, pages), 0)
+    builder = work.builder
+    empty!(builder.counts)
+    empty!(builder.occupied)
+    empty!(builder.pixels)
+    empty!(builder.heights)
+    empty!(builder.nodes)
+    builder.total_hits = 0
+    return work
+end
+
+# Finite grids can have large empty regions at low solar elevation. Index
+# the flat pool by compact slots assigned in order of first contact.
+@inline function _hit_slot!(work::RasterHitWorkspace, idx::Int)
+    counts = work.builder.counts
+    if isempty(work.pages)
+        slot = get!(work.sparse_slots, idx, length(counts) + 1)
+        slot > length(counts) && push!(counts, 0)
+        return slot
+    end
+    page = (idx - 1) ÷ _HIT_PAGE_SIZE + 1
+    base = Int(@inbounds work.pages[page])
+    if iszero(base)
+        base = length(counts) + 1
+        resize!(counts, base + _HIT_PAGE_SIZE - 1)
+        @inbounds for k in base:(base+_HIT_PAGE_SIZE-1)
+            counts[k] = 0
+        end
+        @inbounds work.pages[page] = FlatPoolInt(base)
+    end
+    return base + (idx - 1) % _HIT_PAGE_SIZE
+end
+
+@inline function _append_hit!(work::RasterHitWorkspace, idx::Int, hit::HitRecord, policy::Type)
+    slot = _hit_slot!(work, idx)
+    # The rasterizer computes the depth in Float32 before widening it to
+    # HitRecord, so the existing flat pool stores the original depth exactly.
+    _append_hit!(work.builder, slot, hit, policy)
+end
+
+Base.values(work::RasterHitWorkspace) = values(work.hits)
+function Base.get(work::RasterHitWorkspace, idx::Int, default)
+    idx > 0 || return default
+    if isempty(work.pages)
+        return get(work.hits, get(work.sparse_slots, idx, 0), default)
+    end
+    base = Int(get(work.pages, (idx - 1) ÷ _HIT_PAGE_SIZE + 1, 0))
+    iszero(base) && return default
+    slot = base + (idx - 1) % _HIT_PAGE_SIZE
+    return get(work.hits, slot, default)
+end
+
+function _finalize_flat_pixel_hits(builder::FlatPixelHitBuilder, reuse=nothing)
     n_pixels = length(builder.counts)
     total_hits = builder.total_hits
-    starts = zeros(Int, n_pixels)
-    heights = Vector{Float32}(undef, total_hits)
-    nodes = Vector{FlatPoolInt}(undef, total_hits)
+    if reuse === nothing
+        # A standalone projection (e.g. the moving sun) owns exact-size arrays.
+        starts = zeros(Int, n_pixels)
+        heights = Vector{Float32}(undef, total_hits)
+        nodes = Vector{FlatPoolInt}(undef, total_hits)
+    else
+        starts = resize!(reuse.starts, n_pixels)
+        heights = resize!(reuse.heights, total_hits)
+        nodes = resize!(reuse.nodes, total_hits)
+        fill!(resize!(reuse.sorted, n_pixels), false)
+    end
 
     cursor = 1
     counts = builder.counts
@@ -980,7 +1074,14 @@ function _finalize_flat_pixel_hits(builder::FlatPixelHitBuilder)
     end
     @inbounds for idx in occupied
         counts[idx] -= starts[idx]
+        # The sparse path used a stable merge sort for deep stacks. Avoid
+        # quadratic insertion work when a whole crown overlaps one pixel.
+        if reuse !== nothing && counts[idx] > 32
+            sort!(FlatPixelHitStack(reuse, idx); lt=_hit_sort_lt, alg=Base.Sort.MergeSort)
+            reuse.sorted[idx] = true
+        end
     end
+    reuse === nothing || return reuse
     return FlatPixelHits(starts, counts, occupied, falses(n_pixels), heights, nodes)
 end
 
@@ -3570,13 +3671,16 @@ function _visible_area_from_projection_dense!(
     return visible_area
 end
 
+# A projection borrowed from a workspace is valid until the next call
+# using that workspace. Callers retaining projections always omit it.
 function _prepared_direction_projection(
     prepared::PreparedInterceptionData,
     direction,
     options::LightOptions,
+    workspace=nothing,
 )
-    geometry = prepared.geometry
-    return _direction_projection_cached(geometry, direction, options, prepared.cache_ctx; upper_hit=prepared.upper_hit)
+    return _direction_projection_cached(prepared.geometry, direction, options, prepared.cache_ctx;
+        upper_hit=prepared.upper_hit, workspace)
 end
 
 function _prepared_opaque_ground_context(prepared::PreparedInterceptionData)
@@ -3883,7 +3987,9 @@ function _direction_projection_prepared(
     plotbox;
     upper_hit::Union{Nothing,Bool}=nothing,
     dense_pixel_hits::Bool=true,
+    workspace=nothing,
 )
+    cells = Base.checked_mul(plotbox.nx, plotbox.ny)
     toricity = _cfg_toricity(options)
     use_upper_hit = upper_hit === nothing ? false : Bool(upper_hit)
     unit_scale = 1.0f0
@@ -3893,11 +3999,17 @@ function _direction_projection_prepared(
         use_dense_table &&
         !use_upper_hit &&
         (stack_type === Vector{HitRecord}) &&
-        (plotbox.nx * plotbox.ny <= typemax(FlatPoolInt)) &&
+        (cells <= typemax(FlatPoolInt)) &&
         (length(node_ids) <= typemax(FlatPoolInt))
+    # A flat pool slot must fit in FlatPoolInt even at full occupancy.
+    if workspace !== nothing && cells > typemax(FlatPoolInt)
+        workspace = nothing
+    end
     pixel_hits =
-        if use_flat_hit_pool
-            FlatPixelHitBuilder(plotbox.nx * plotbox.ny)
+        if workspace !== nothing
+            _reset_hits!(workspace, cells)
+        elseif use_flat_hit_pool
+            FlatPixelHitBuilder(cells)
         else
             _pixel_hits_table(stack_type, use_dense_table, plotbox, use_upper_hit)
         end
@@ -3919,7 +4031,11 @@ function _direction_projection_prepared(
         unit_scale,
         stack_type,
     )
-    use_flat_hit_pool && (pixel_hits = _finalize_flat_pixel_hits(pixel_hits))
+    if workspace !== nothing
+        _finalize_flat_pixel_hits(workspace.builder, workspace.hits)
+    elseif use_flat_hit_pool
+        pixel_hits = _finalize_flat_pixel_hits(pixel_hits)
+    end
     _apply_debug_drop_leading_hit!(
         pixel_hits,
         node_hits,
@@ -3997,6 +4113,7 @@ function _direction_projection_cached(
     options::LightOptions,
     cache_ctx;
     upper_hit::Bool=false,
+    workspace=nothing,
 )
     if cache_ctx === nothing
         frame = _projection_raster_inputs(geometry.vertices, geometry.faces, direction,
@@ -4011,6 +4128,7 @@ function _direction_projection_cached(
             frame.plotbox;
             upper_hit=upper_hit,
             dense_pixel_hits=true,
+            workspace,
         )
     end
 
@@ -5762,8 +5880,9 @@ function _compute_first_order(
     emitter_escaped_power_nir = zeros(Float64, length(geometry.node_ids))
     hits_per_node = zeros(Int, length(geometry.node_ids))
 
+    hit_workspace = _raster_hit_workspace(prepared, options, opaque_ground)
     for (k, sector) in enumerate(turtle.sectors)
-        projection = _prepared_direction_projection(prepared, sector.direction, options)
+        projection = _prepared_direction_projection(prepared, sector.direction, options, hit_workspace)
         visible_area = _first_order_visible_area(prepared, projection,
             sector.direction, options, opaque_ground)
         if sky_sum !== nothing
