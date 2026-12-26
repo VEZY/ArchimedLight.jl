@@ -54,6 +54,47 @@ end
     end
 end
 
+@testitem "CPU sky view reuses projected stacks with or without scattering" tags = [:fast, :synthetic, :sky_fraction] setup = [HelperModule, OpaqueGroundHarness] begin
+    AL = ArchimedLight
+    H = HelperModule
+    scene = H._synthetic_horizontal_scene([
+        (x0=0., x1=1., y0=0., y1=1., z=0., object_id=1),
+        (x0=0., x1=1., y0=0., y1=1., z=0.1, object_id=2),
+    ])
+    sensor = H._synthetic_horizontal_scene([
+        (x0=0., x1=1., y0=0., y1=1., z=1., group="sensor", type="plate", object_id=1),
+        (x0=0., x1=1., y0=0., y1=1., z=0.1, group="plant", type="plate", object_id=2),
+    ])
+    sky = AL.SkyState(180., 75., 400., 450., 0.75, 0.25)
+    for (geometry, models) in (
+        (scene, H._default_synthetic_models()),
+        (scene, H._default_synthetic_models(transparency=0.6)),
+        (sensor, H._virtual_sensor_models()),
+        (OpaqueGroundHarness.scene(tilt=60., collectors=false), OpaqueGroundHarness.models()),
+        (OpaqueGroundHarness.scene(tilt=60., collectors=true), OpaqueGroundHarness.models()),
+    ), scattering in (false, true)
+        options = AL.LightOptions(; turtle_sectors=6, toricity=false, pixel_size=0.05,
+            all_in_turtle=false, scattering, cache_radiation=false, include_sky_fraction=true)
+        sim = AL.LightSimulation(geometry, models; options)
+        step = AL.run_light(sim, sky; step_duration_seconds=3600.)
+        @test any(s -> s.source === :sun, step.turtle.sectors)
+        # Compare with an independent, fully opaque pass over only the sky.
+        expected = AL._compute_sky_fraction(geometry, sim.models, step.turtle, options)
+        @test step.sky_fraction == expected
+        @test any(>(0.0), values(expected))
+        # Numerical parity alone would also pass if the separate pass returned.
+        result = AL._uncached_step_interception(sim.cache, AL.RasterCPUBackend(),
+            step.turtle, step.fluxes, Dict{String,Float64}())
+        @test result.sky_sum !== nothing
+        @test AL._sky_fraction_by_node(geometry, result.prepared.geometry.node_ids, result.sky_sum) == expected
+
+        off = AL.LightOptions(options; include_sky_fraction=false)
+        reference = AL.run_light(AL.LightSimulation(geometry, models; options=off), sky;
+            step_duration_seconds=3600.)
+        @test reference.sky_fraction === nothing
+        @test H._budgets_close(reference.budget, step.budget; atol=0., rtol=0.)
+    end
+end
 
 @testitem "Synthetic case single_plate_direct" tags = [:synthetic, :fast, :single_plate_direct] setup = [HelperModule] begin
     scene = HelperModule._synthetic_horizontal_scene([(x0=0.0, x1=1.0, y0=0.0, y1=1.0, z=1.0, group="plate", type="plate", object_id=1)])

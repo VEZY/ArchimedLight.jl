@@ -159,6 +159,38 @@ end
     end
 end
 
+@testitem "Pixel cache isolates debug edits in either run order" tags = [:fast, :finite_projection, :cache_pixel_table] setup = [HelperModule] begin
+    using StaticArrays: SVector
+    AL = ArchimedLight
+    scene = HelperModule._synthetic_horizontal_scene([
+        (x0=0.0, x1=1.0, y0=0.0, y1=1.0, z=0.0),
+    ])
+    models = HelperModule._default_synthetic_models()
+    direction = SVector(0.0, 0.0, 1.0)
+    normal = AL.LightOptions(toricity=false, pixel_size=0.1, cache_pixel_table=true)
+    debug(node_id, x, y) = AL.LightOptions(normal; debug_drop_leading_hit=(; node_id, x, y))
+    edited = debug(1, 4, 4)
+    function hits(options, dir)
+        prepared = AL._prepare_interception_data(scene, models, options)
+        ctx = AL.ProjectionCacheContext(dir, prepared.cache_ctx.scene_key)
+        projection = AL._direction_projection_cached(prepared.geometry, direction, options, ctx)
+        return projection.node_hits[1]
+    end
+    reference = mktempdir(dir -> hits(normal, dir))
+    for edit_first in (false, true)
+        mktempdir() do dir
+            order = edit_first ? (edited, normal) : (normal, edited)
+            for opts in (order..., order...)
+                @test hits(opts, dir) == reference - (opts === edited)
+            end
+            @test hits(debug(2, 4, 4), dir) == reference
+            @test hits(debug(1, 5, 4), dir) == reference - 1
+            @test hits(debug(1, 4, 5), dir) == reference - 1
+            @test length(readdir(dir)) == 5
+        end
+    end
+end
+
 @testitem "Finite sky visibility remains geometric under zero forcing" tags = [:synthetic, :fast, :finite_projection, :sky_fraction] setup = [HelperModule] begin
     AL = ArchimedLight
     scene = HelperModule._synthetic_horizontal_scene([
