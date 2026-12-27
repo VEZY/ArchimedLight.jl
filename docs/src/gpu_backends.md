@@ -131,13 +131,33 @@ grid needs no new first-order projection or device read. With
 `all_in_turtle=false`, moving the sun replaces a single solar response and
 preserves the fixed sky sectors.
 
-The `memory_limit_bytes` keyword of `LightSimulation` bounds retained
-directional responses, including cached scattering buffers. Separate
-working space is needed for geometry and the raster. Inspect
-`cache_summary(sim).resident_bytes` and `cached_turtle_count` after a run.
-If responses exceed the available budget, `mode=:topology_fallback`
-allows the simulation to continue without retaining them. After editing a
-tree, rebuild the geometry and call `update_scene!(sim, scene)`.
+Enable caching on the simulation from the first example, run one step,
+and inspect how much work the next step can reuse.
+
+```julia
+update_options!(sim, LightOptions(sim.options; cache_radiation=true, all_in_turtle=true))
+step = run_light(sim, first(meteo))
+info = cache_summary(sim)
+@show info.mode info.resident_bytes info.memory_limit_bytes
+@show info.cached_sector_count info.cached_full_response_sector_count
+```
+
+With scattering enabled, the GPU computes the missing responses for the
+illuminated sectors. ArchimedLight gives the resulting PAR and NIR vectors
+on the host priority over keeping the uploaded graph on the device. If
+the upload would exceed the cache budget, later steps can still reuse
+the saved vectors when only the irradiance changes.
+
+For example, one fixed grid with 16 illuminated sectors and both bands
+can retain 32 scattering responses. Check `cached_full_response_sector_count`
+for the actual count. A cache in `:full` mode can still have fewer responses
+if the memory limit is tight or some sectors have received no light.
+
+The `memory_limit_bytes` keyword of `LightSimulation` limits retained cache
+data. Geometry, rasterization and temporary device buffers require additional
+working memory. If the directional data cannot fit, `:topology_fallback`
+allows the simulation to continue without retaining the responses.
+After editing a tree, rebuild the geometry and call `update_scene!(sim, scene)`.
 
 ## Configuration
 

@@ -39,6 +39,36 @@
     end
 end
 
+@testitem "Ground lookup and summaries resolve inherited attributes once" tags=[:fast, :scene_preparation] setup=[ScenePreparationHelper] begin
+    using ArchimedLight
+    import MultiScaleTreeGraph as MTG
+    scene = ScenePreparationHelper.scene()
+    reads = Ref(0)
+    MTG.attribute!(scene.mtg, :functional_group, ScenePreparationHelper.CountedGroup(reads))
+    MTG.attribute!(scene.mtg, :plantID, "12")
+    for nid in keys(scene.nodes)
+        node = MTG.get_node(scene.mtg, nid)
+        delete!(node, :group)
+        delete!(node, :functional_group)
+        nid == 1 || delete!(node, :object_id)
+    end
+    @test !ArchimedLight._scene_has_group_type(scene, "pavement", "Cobblestone")
+    @test reads[] == 1
+    @test ArchimedLight._scene_has_group_type(scene, "lamp", "panel")
+    @test !ArchimedLight._scene_has_group_type(scene, "lamp", "Scene")
+    models = models_for("lamp" => ("panel" => translucent(par=0.15, nir=0.5),))
+    reads[] = 0
+    summary = summarize_scene(scene; models)
+    @test reads[] == 1
+    @test summary.object_count == 2
+    @test only(summary.group_types).object_ids == [1, 12]
+    @test isempty(summary.missing_models)
+    MTG.attribute!(MTG.get_node(scene.mtg, 2), :group, "other")
+    @test ArchimedLight._scene_has_group_type(scene, "other", "panel")
+    @test summarize_scene(scene; models).missing_models == [("other", "panel")]
+end
+
+
 @testitem "Scene preparation reuses semantic maps for emitters" tags=[:fast, :scene_preparation] setup=[ScenePreparationHelper] begin
     using ArchimedLight
     import MultiScaleTreeGraph

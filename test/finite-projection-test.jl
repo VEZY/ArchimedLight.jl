@@ -318,3 +318,57 @@ end
         @test finite.pixels_area == periodic.pixels_area == [0.625, 0.625, 1.25]
     end
 end
+
+@testitem "Finite raster reuses only the current direction's hits" tags = [:fast, :finite_projection, :hit_workspace] setup = [HelperModule] begin
+    using StaticArrays: SVector
+    AL = ArchimedLight
+    # Deep stacks with tied heights exercise stable ordering and duplicate hits.
+    scene = HelperModule._synthetic_horizontal_scene([
+        (x0=0., x1=1., y0=0., y1=1., z=Float64(i % 5), object_id=i) for i in 1:40
+    ])
+    models = HelperModule._default_synthetic_models()
+    options = AL.LightOptions(toricity=false, pixel_size=0.1, scattering=true)
+    prepared = AL._prepare_interception_data(scene, models, options)
+    g = prepared.geometry
+    direction = SVector(0., 0., 1.)
+    work = AL._raster_hit_workspace(prepared, options, nothing)
+    @test work !== nothing
+    @test AL._raster_hit_workspace(prepared, options, :ground) === nothing
+    for opts in (AL.LightOptions(options; toricity=true), AL.LightOptions(options; scattering=false),
+        AL.LightOptions(options; cache_pixel_table=true),
+        AL.LightOptions(options; pixel_hit_stack_mode=AL.SmallPixelHitStack),
+        AL.LightOptions(options; pixel_hit_stack_mode=AL.VectorPixelHitStack),
+        AL.LightOptions(options; debug_drop_leading_hit=(node_id=1, x=4, y=4)))
+        @test AL._raster_hit_workspace(AL._prepare_interception_data(scene, models, opts), opts, nothing) === nothing
+    end
+
+    too_large = (; nx=typemax(Int), ny=2)
+    @test_throws OverflowError AL._direction_projection_prepared(g.vertices, g.faces,
+        g.face2node_index, g.node_ids, direction, options, too_large; workspace=work)
+    # Alternate dense, sparse and empty frames, then return to the first size.
+    # The oversized grid must switch to an index of touched pixels only.
+    for (nx, ny, x) in ((301, 1000, 0.), (1001, 501, -2.), (19, 11, 5.), (10000, 10000, 0.), (301, 1000, 0.))
+        box = (; nx, ny, origin_x=x, origin_y=0., pix_x=0.1, pix_y=0.1, pixel_area=0.01)
+        result = AL._direction_projection_prepared(g.vertices, g.faces, g.face2node_index,
+            g.node_ids, direction, options, box; workspace=work)
+        ref = AL._direction_projection_materialized(g.vertices, g.faces, g.face2node,
+            g.face2node_index, g.node_ids, direction, options, box; dense_pixel_hits=false)
+        @test result.pixel_hits === work
+        if nx == 10000
+            @test isempty(work.pages)
+            @test length(work.sparse_slots) == length(ref.pixel_hits)
+        else
+            @test isempty(work.sparse_slots)
+            @test length(work.builder.counts) <= AL._HIT_PAGE_SIZE * length(ref.pixel_hits)
+        end
+        @test AL._dense_projection_hits(ref, g) == result.node_hits
+        @test count(!isempty, values(result.pixel_hits)) == length(ref.pixel_hits)
+        @test isempty(ref.pixel_hits) == (x == 5.)
+        for (i, refstack) in ref.pixel_hits
+            stack = get(result.pixel_hits, i, nothing)
+            AL._sort_hit_stack!(stack)
+            AL._sort_hit_stack!(refstack)
+            @test collect(stack) == [(height, g.node_index[node]) for (height, node) in refstack]
+        end
+    end
+end

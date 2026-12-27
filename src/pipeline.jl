@@ -432,9 +432,10 @@ function _build_sector_responses(
     sky_scratch = options.include_sky_fraction ? _sky_area_scratch(prepared, opaque_ground) : nothing
     sky_visible_sum = sky_scratch === nothing ? nothing : zeros(Float64, length(geometry.node_ids))
 
+    hit_workspace = _raster_hit_workspace(prepared, options, opaque_ground)
     for i in 1:n
         sector = turtle.sectors[i]
-        projection = _prepared_direction_projection(prepared, sector.direction, options)
+        projection = _prepared_direction_projection(prepared, sector.direction, options, hit_workspace)
         sector_area = _first_order_visible_area(prepared, projection,
             sector.direction, options, opaque_ground)
         if sky_visible_sum !== nothing
@@ -969,8 +970,9 @@ function _stream_first_order_with_scattering_topology(
     emitter_escaped_fraction =
         isempty(prepared.emitter_nodes) ? nothing : Dict{Int,Float64}()
 
+    hit_workspace = _raster_hit_workspace(prepared, options, opaque_ground)
     for (k, sector) in enumerate(turtle.sectors)
-        projection = _prepared_direction_projection(prepared, sector.direction, options)
+        projection = _prepared_direction_projection(prepared, sector.direction, options, hit_workspace)
         visible_area = _first_order_visible_area(prepared, projection,
             sector.direction, options, opaque_ground)
 
@@ -2592,10 +2594,14 @@ function check_scene(scene::PlantGeom.SceneGeometry)
 end
 
 function _missing_model_pairs(scene::PlantGeom.SceneGeometry, models::LightModels)
-    missing = Set{Tuple{String,String}}()
-    ignored = _ignored_group_types(models)
     node_ids = unique(scene.face2node)
     node_group, node_type = _scene_group_type_maps(scene, node_ids)
+    return _missing_model_pairs(node_ids, models, node_group, node_type)
+end
+
+function _missing_model_pairs(node_ids, models::LightModels, node_group, node_type)
+    missing = Set{Tuple{String,String}}()
+    ignored = _ignored_group_types(models)
     ignored_nodes = _ignored_node_ids(node_ids, node_group, node_type, ignored)
     for nid in node_ids
         nid in ignored_nodes && continue
@@ -2670,10 +2676,13 @@ function summarize_scene(scene::PlantGeom.SceneGeometry; models=nothing)
     for nid in scene.face2node
         face_counts[nid] = get(face_counts, nid, 0) + 1
     end
-    for (nid, node) in scene.nodes
-        group = _scene_group(scene, nid, "")
-        type_name = _scene_type(scene, nid, "")
-        object_id = _scene_object_id(scene, nid, -1)
+    object_values = Dict{Int,Any}()
+    groups, types = _scene_group_type_maps(scene, keys(scene.nodes); object_values)
+    all_object_ids = Set{Int}()
+    for nid in keys(scene.nodes)
+        group, type_name = groups[nid], types[nid]
+        object_id = _as_int_or_default(get(object_values, nid, nothing), -1)
+        object_id > 0 && push!(all_object_ids, object_id)
         key = (group, type_name)
         current = get(buckets, key, (nodes=0, faces=0, area=0.0, object_ids=Set{Int}()))
         object_ids = current.object_ids
@@ -2699,17 +2708,13 @@ function summarize_scene(scene::PlantGeom.SceneGeometry; models=nothing)
             ),
         )
     end
-    missing = models === nothing ? Tuple{String,String}[] : _missing_model_pairs(scene, prepare_models(models))
+    missing = models === nothing ? Tuple{String,String}[] :
+        _missing_model_pairs(collect(keys(face_counts)), prepare_models(models), groups, types)
     warnings = String[]
     scene.scene_xy_bounds === nothing && push!(warnings, "Scene has no XY domain. Pass `domain=` to `PlantGeom.make_scene` or `scene_xy_bounds=` to `PlantGeom.prepare_scene`.")
     isempty(scene.nodes) && push!(warnings, "Scene has no geometric nodes.")
     domain = scene.scene_xy_bounds === nothing ? nothing : Tuple(Float64(v) for v in scene.scene_xy_bounds)
-    object_ids = Set{Int}()
-    for nid in keys(scene.nodes)
-        object_id = _scene_object_id(scene, nid, -1)
-        object_id > 0 && push!(object_ids, object_id)
-    end
-    return SceneSummary(domain, length(scene.nodes), length(scene.face2node), length(object_ids), group_types, missing, warnings)
+    return SceneSummary(domain, length(scene.nodes), length(scene.face2node), length(all_object_ids), group_types, missing, warnings)
 end
 
 function _meteo_rows_and_indices_for_check(
@@ -3244,8 +3249,11 @@ function _cached_scattering_graph!(
 end
 
 function _scattering_device_cache_snapshot(graph::ScatteringTransferGraph)
+    previous_dense = graph.dense[]
     dense = _dense_scattering_graph(graph)
     return (
+        graph=graph,
+        previous_dense=previous_dense,
         dense=dense,
         static_cache=copy(dense.static.device_cache),
         graph_cache=copy(dense.device_cache),
@@ -3257,17 +3265,48 @@ function _restore_scattering_device_caches!(snapshot)
     merge!(snapshot.dense.static.device_cache, snapshot.static_cache)
     empty!(snapshot.dense.device_cache)
     merge!(snapshot.dense.device_cache, snapshot.graph_cache)
+    snapshot.graph.dense[] = snapshot.previous_dense
     return nothing
+end
+
+# A failing solver may already have uploaded buffers. Roll them back so a
+# retry cannot mistake them for storage charged by an earlier successful solve.
+function _solve_with_device_snapshot(solve, graph::ScatteringTransferGraph)
+    snapshot = _scattering_device_cache_snapshot(graph)
+    try
+        return solve(), snapshot
+    catch
+        _restore_scattering_device_caches!(snapshot)
+        rethrow()
+    end
+end
+
+function _scattering_retained_bytes(entry::TurtleLightCacheEntry, snapshot, response)
+    # The two device dictionaries only grow by get! during a solve. Recount
+    # shared storage on the first upload of a band or a lazy graph build.
+    dense = snapshot.dense
+    if entry.scattering_graph !== snapshot.graph ||
+       snapshot.previous_dense === nothing ||
+       length(dense.static.device_cache) != length(snapshot.static_cache) ||
+       length(dense.device_cache) != length(snapshot.graph_cache)
+        return _turtle_cache_entry_retained_bytes(entry)
+    end
+    # Sector slots and their metadata are preallocated. Only a fresh PAR/NIR
+    # vector survives the solve, matching the deduction when the sun moves.
+    response === nothing && return entry.resident_bytes
+    isempty(response) && return _turtle_cache_entry_retained_bytes(entry)
+    return entry.resident_bytes + Base.summarysize(response)
 end
 
 function _commit_cached_entry_growth!(
     cache::LightSimulationCache,
     entry::TurtleLightCacheEntry,
     device_snapshot,
+    response::Union{Nothing,Vector{Float64}}=nothing,
 )
-    retained_bytes = _turtle_cache_entry_retained_bytes(entry)
+    retained_bytes = _scattering_retained_bytes(entry, device_snapshot, response)
     additional_bytes = max(retained_bytes - entry.resident_bytes, 0)
-    cache.mode == :partial &&
+    retained_bytes <= cache.memory_limit_bytes && cache.mode == :partial &&
         _evict_cache_entries!(cache, additional_bytes; protect_key=entry.key)
     entry_is_resident = get(cache.entries, entry.key, nothing) === entry
     if entry_is_resident && _cache_can_store_bytes(cache, additional_bytes)
@@ -3290,14 +3329,6 @@ function _sector_band_cache_vectors!(
     else
         return nothing, nothing, nothing
     end
-end
-
-function _cached_sector_band_uses_cpu_dense(
-    graph::ScatteringTransferGraph,
-    backend::ScatteringBackend,
-)
-    backend isa RaycastScatteringBackend && return true
-    return false
 end
 
 function _fill_sector_band_initial_matrix!(
@@ -3345,21 +3376,78 @@ function _sector_band_initial_vector(
     return initial_power
 end
 
+function _solve_dense_sector(graph, responses, sector_idx, band, options, backend)
+    initial = _sector_band_initial_vector(responses, sector_idx, band)
+    return _compute_scattering_band_dense(
+        graph, initial, options, backend;
+        band,
+        default_coeff=band == "NIR" ? graph.default_coeff_nir : graph.default_coeff_par,
+        coeff_by_node=band == "NIR" ? graph.coeff_nir_by_node : graph.coeff_par_by_node,
+    )
+end
+
+function _cache_device_sectors!(
+    cache::LightSimulationCache,
+    entry::TurtleLightCacheEntry,
+    backend::RasterGPUScatteringBackend,
+    par_indices,
+    nir_indices,
+)
+    get(cache.entries, entry.key, nothing) === entry || return nothing
+    missing = Tuple{Int,String}[]
+    for (band, indices) in (("PAR", par_indices), ("NIR", nir_indices))
+        target, _, _ = _sector_band_cache_vectors!(entry, band)
+        for i in indices
+            target[i] === nothing && push!(missing, (i, band))
+        end
+    end
+    isempty(missing) && return nothing
+
+    responses = entry.responses_cache
+    n_nodes = length(responses.node_ids)
+    iszero(n_nodes) && return nothing
+    graph = _cached_scattering_graph!(cache, entry)
+    graph.node_ids == responses.prepared.geometry.node_ids || return nothing
+
+    # Reserve host answers for both bands before considering reusable device
+    # storage. The accumulation loop handles any remaining misses just once.
+    vector_bytes = Base.summarysize(zeros(Float64, n_nodes))
+    capacity = max(0, cache.memory_limit_bytes - entry.resident_bytes) ÷ vector_bytes
+    n_keep = min(length(missing), capacity)
+    iszero(n_keep) && return nothing
+    resize!(missing, n_keep)
+    required_bytes = n_keep * vector_bytes
+    cache.mode == :partial && _evict_cache_entries!(cache, required_bytes; protect_key=entry.key)
+    _cache_can_store_bytes(cache, required_bytes) || return nothing
+
+    # One upload serves every missing direction. Keep results local until
+    # the last solve succeeds, so a failed batch leaves no partial answers.
+    results, snapshot = _solve_with_device_snapshot(graph) do
+        map(missing) do (i, band)
+            _solve_dense_sector(graph, responses, i, band, cache.options, backend)
+        end
+    end
+    for ((i, band), (dense, it, conv)) in zip(missing, results)
+        target, iterations, converged = _sector_band_cache_vectors!(entry, band)
+        target[i] = dense
+        iterations[i] = it
+        converged[i] = conv
+    end
+    # Once the independent Float64 vectors are charged, an oversized device
+    # upload can be rolled back without discarding the answers it produced.
+    entry.resident_bytes += required_bytes
+    cache.resident_bytes += required_bytes
+    _commit_cached_entry_growth!(cache, entry, snapshot)
+    return nothing
+end
+
 function _ensure_sector_band_caches_batch!(
     cache::LightSimulationCache,
     entry::TurtleLightCacheEntry,
     sector_indices::Vector{Int},
-    band::String,
+    band_u::String,
 )
     isempty(sector_indices) && return nothing
-    band_u = uppercase(band)
-    if band_u != "PAR" && band_u != "NIR"
-        for sector_idx in sector_indices
-            _ensure_sector_band_cache!(cache, entry, sector_idx, band_u)
-        end
-        return nothing
-    end
-
     target, iterations, converged = _sector_band_cache_vectors!(entry, band_u)
     missing = Int[]
     for sector_idx in sector_indices
@@ -3368,14 +3456,6 @@ function _ensure_sector_band_caches_batch!(
     isempty(missing) && return nothing
 
     graph = _cached_scattering_graph!(cache, entry)
-    backend = _cached_scattering_backend(cache)
-    if !_cached_sector_band_uses_cpu_dense(graph, backend)
-        for sector_idx in missing
-            _ensure_sector_band_cache!(cache, entry, sector_idx, band_u)
-        end
-        return nothing
-    end
-
     n_nodes = length(entry.responses_cache.node_ids)
     required_bytes = length(missing) * Base.summarysize(zeros(Float64, n_nodes))
     cache.mode == :partial && _evict_cache_entries!(cache, required_bytes; protect_key=entry.key)
@@ -3420,23 +3500,14 @@ function _ensure_sector_band_cache!(
     graph = _cached_scattering_graph!(cache, entry)
     backend = _cached_scattering_backend(cache)
     if (band_u == "PAR" || band_u == "NIR") && graph.node_ids == geometry.node_ids
-        device_snapshot = _scattering_device_cache_snapshot(graph)
-        initial_power = _sector_band_initial_vector(entry.responses_cache, sector_idx, band_u)
-        coeff_by_node = band_u == "NIR" ? graph.coeff_nir_by_node : graph.coeff_par_by_node
-        default_coeff = band_u == "NIR" ? graph.default_coeff_nir : graph.default_coeff_par
-        dense, it, conv = _compute_scattering_band_dense(
-            graph,
-            initial_power,
-            options,
-            backend;
-            band=band_u,
-            default_coeff=default_coeff,
-            coeff_by_node=coeff_by_node,
-        )
+        result, device_snapshot = _solve_with_device_snapshot(graph) do
+            _solve_dense_sector(graph, entry.responses_cache, sector_idx, band_u, options, backend)
+        end
+        dense, it, conv = result
         target[sector_idx] = dense
         iterations[sector_idx] = it
         converged[sector_idx] = conv
-        if !_commit_cached_entry_growth!(cache, entry, device_snapshot)
+        if !_commit_cached_entry_growth!(cache, entry, device_snapshot, dense)
             target[sector_idx] = nothing
             iterations[sector_idx] = 0
             converged[sector_idx] = true
@@ -3458,8 +3529,7 @@ function _ensure_sector_band_cache!(
         emitter_band_par=nothing,
         emitter_band_nir=nothing,
     )
-    device_snapshot = _scattering_device_cache_snapshot(graph)
-    result =
+    result, device_snapshot = _solve_with_device_snapshot(graph) do
         compute_scattering_band(
             graph,
             first,
@@ -3467,6 +3537,7 @@ function _ensure_sector_band_cache!(
             backend=backend,
             band=band_u,
         )
+    end
     _commit_cached_entry_growth!(cache, entry, device_snapshot)
     dense = _dense_vector_from_node_values(result.added_power_per_node, geometry)
     # Custom wavebands are intentionally transient: their unbounded key space
@@ -3491,18 +3562,19 @@ function _assemble_cached_scattering(
     if entry.responses_cache.emitter_transfer !== nothing
         first = _combine_sector_responses(entry.responses_cache, fluxes)
         graph = _cached_scattering_graph!(cache, entry)
-        device_snapshot = _scattering_device_cache_snapshot(graph)
-        result = _compute_scattering_with_flags(
-            cache.scene,
-            cache.models,
-            entry.turtle,
-            first,
-            options;
-            mode=cache.scattering_mode,
-            backend=_cached_scattering_backend(cache),
-            nir_scattering=nir_scattering,
-            scattering_graph=graph,
-        )
+        result, device_snapshot = _solve_with_device_snapshot(graph) do
+            _compute_scattering_with_flags(
+                cache.scene,
+                cache.models,
+                entry.turtle,
+                first,
+                options;
+                mode=cache.scattering_mode,
+                backend=_cached_scattering_backend(cache),
+                nir_scattering=nir_scattering,
+                scattering_graph=graph,
+            )
+        end
         _commit_cached_entry_growth!(cache, entry, device_snapshot)
         return result
     end
@@ -3521,8 +3593,13 @@ function _assemble_cached_scattering(
             push!(nir_sector_indices, i)
         end
     end
-    _ensure_sector_band_caches_batch!(cache, entry, par_sector_indices, "PAR")
-    nir_scattering && _ensure_sector_band_caches_batch!(cache, entry, nir_sector_indices, "NIR")
+    backend = _cached_scattering_backend(cache)
+    if backend isa RasterGPUScatteringBackend
+        _cache_device_sectors!(cache, entry, backend, par_sector_indices, nir_sector_indices)
+    elseif backend isa RaycastScatteringBackend
+        _ensure_sector_band_caches_batch!(cache, entry, par_sector_indices, "PAR")
+        nir_scattering && _ensure_sector_band_caches_batch!(cache, entry, nir_sector_indices, "NIR")
+    end
     for i in eachindex(entry.turtle.sectors)
         pf = fluxes.par[i]
         if pf != 0.0
@@ -3593,15 +3670,16 @@ function _compute_extra_band_light_cached(
                 )
                 if any(!iszero, values(emitter_power))
                     graph = _cached_scattering_graph!(cache, entry)
-                    device_snapshot = _scattering_device_cache_snapshot(graph)
-                    band_result = compute_scattering_band(
-                        graph,
-                        first_band,
-                        cache.options;
-                        mode=cache.scattering_mode,
-                        backend=_cached_scattering_backend(cache),
-                        band=band,
-                    )
+                    band_result, device_snapshot = _solve_with_device_snapshot(graph) do
+                        compute_scattering_band(
+                            graph,
+                            first_band,
+                            cache.options;
+                            mode=cache.scattering_mode,
+                            backend=_cached_scattering_backend(cache),
+                            band=band,
+                        )
+                    end
                     _commit_cached_entry_growth!(cache, entry, device_snapshot)
                     band_result.added_power_per_node
                 else

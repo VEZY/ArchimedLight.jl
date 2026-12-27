@@ -104,6 +104,111 @@ function test_radiation_cache_gpu(device)
         end
     end
 
+    @testset "Incremental sector storage and device cache rollback" begin
+        sim = simulation(models(leaf, leaf), AL.LightOptions(base; scattering=true))
+        solve(sim, nothing; intensity=0.)
+        cache = sim.cache
+        entry = only(values(cache.entries))
+        graph = AL._cached_scattering_graph!(cache, entry)
+        dense = AL._dense_scattering_graph(graph)
+        @test dense.static === entry.responses_cache.scattering_topology.dense_static[]
+        limit = cache.memory_limit_bytes
+        store(i, band) = first(AL._ensure_sector_band_cache!(cache, entry, i, band))
+        function check_bytes()
+            @test cache.resident_bytes == entry.resident_bytes ==
+                AL._summarysize_turtle_cache_entry_retained_bytes(entry)
+            @test cache.resident_bytes <= cache.memory_limit_bytes
+        end
+
+        # A first upload that cannot fit must leave no device buffers behind.
+        cache.memory_limit_bytes = cache.resident_bytes
+        transient = store(1, "PAR")
+        @test entry.par_added_per_sector[1] === nothing
+        @test isempty(dense.static.device_cache) && isempty(dense.device_cache)
+        check_bytes()
+        cache.memory_limit_bytes = limit
+        par = store(1, "PAR")
+        @test par ≈ transient
+        @test entry.par_added_per_sector[1] === par
+        check_bytes()
+
+        # A failed upload must not make an unaccounted buffer look like a hit
+        # when the same graph is used again.
+        @test_throws ErrorException AL._solve_with_device_snapshot(graph) do
+            dense.device_cache[:incomplete] = zeros(3)
+            error("simulated failure after upload")
+        end
+        @test !haskey(dense.device_cache, :incomplete)
+        check_bytes()
+
+        # Reusing PAR buffers needs exactly one new host vector.
+        delta = Base.summarysize(par)
+        cache.memory_limit_bytes = cache.resident_bytes + delta - 1
+        store(2, "PAR")
+        @test entry.par_added_per_sector[2] === nothing
+        check_bytes()
+        cache.memory_limit_bytes += 1
+        second = store(2, "PAR")
+        @test entry.par_added_per_sector[2] === second
+        @test store(2, "PAR") === second
+        @test cache.resident_bytes == cache.memory_limit_bytes
+        check_bytes()
+
+        # NIR also needs new coefficients. Keep the existing PAR buffers.
+        saved = copy(dense.static.device_cache)
+        cache.memory_limit_bytes += delta
+        store(1, "NIR")
+        @test entry.nir_added_per_sector[1] === nothing
+        @test keys(dense.static.device_cache) == keys(saved)
+        @test all(dense.static.device_cache[k] === v for (k, v) in saved)
+        check_bytes()
+        cache.memory_limit_bytes = limit
+        store(1, "NIR")
+        @test entry.nir_added_per_sector[1] !== nothing
+        check_bytes()
+    end
+
+    @testset "Sector answers survive a transient device upload" begin
+        opts = AL.LightOptions(base; scattering=true)
+        reference = simulation(models(leaf, leaf), opts)
+        expected = solve(reference, nothing)
+        expected2 = solve(reference, nothing; intensity=2.)
+        # Also test the ceiling at which PAR uploads alone would crowd
+        # out both NIR answers if the bands were processed separately.
+        par_only = simulation(models(leaf, leaf), opts)
+        solve(par_only, nothing; intensity=0.)
+        par_entry = only(values(par_only.cache.entries))
+        for i in 1:2
+            AL._ensure_sector_band_cache!(par_only.cache, par_entry, i, "PAR")
+        end
+        par_limit = par_only.cache.resident_bytes
+        for budget in (:exact, :short, :par_only)
+            sim = simulation(models(leaf, leaf), opts)
+            solve(sim, nothing; intensity=0.)
+            cache = sim.cache
+            entry = only(values(cache.entries))
+            graph = AL._cached_scattering_graph!(cache, entry)
+            dense = AL._dense_scattering_graph(graph)
+            before = cache.resident_bytes
+            delta = Base.summarysize(zeros(Float64, length(graph.node_ids)))
+            shortfall = budget == :short ? 1 : 0
+            @test par_limit > before + 4 * delta
+            cache.memory_limit_bytes = budget == :par_only ? par_limit : before + 4 * delta - shortfall
+            compare_step(solve(sim, nothing), expected)
+            answers = [entry.par_added_per_sector; entry.nir_added_per_sector]
+            @test AL.cache_summary(sim).cached_full_response_sector_count == 4 - shortfall
+            @test cache.resident_bytes == before + (4 - shortfall) * delta
+            @test cache.resident_bytes == AL._summarysize_turtle_cache_entry_retained_bytes(entry)
+            @test isempty(dense.static.device_cache) && isempty(dense.device_cache)
+            compare_step(solve(sim, nothing; intensity=2.), expected2)
+            @test all(a === b for (a, b) in zip(answers, [entry.par_added_per_sector; entry.nir_added_per_sector]))
+            @test isempty(dense.static.device_cache) && isempty(dense.device_cache)
+            @test cache.resident_bytes == entry.resident_bytes ==
+                AL._summarysize_turtle_cache_entry_retained_bytes(entry) <= cache.memory_limit_bytes
+        end
+    end
+
+
     @testset "GPU response memory limit, emitters and ordinary sky series" begin
         m = models(leaf, leaf)
         limited = simulation(m, base; memory_limit_bytes=1)
