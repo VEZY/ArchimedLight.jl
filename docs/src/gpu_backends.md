@@ -165,8 +165,12 @@ After editing a tree, rebuild the geometry and call `update_scene!(sim, scene)`.
 ground requires this stack even for first-order light. `tile_size` and
 `tile_face_capacity` control face binning. For projections that need only
 the uppermost hit, use `top_hit_tile_size` and `top_hit_tile_face_capacity`.
-A tile or stack overflow raises an error. Increase the reported capacity
-and check available memory before retrying.
+For large finite scenes, the GPU can allocate fewer layers than the
+configured limit. Eligible first-order projections with one pixel per tile
+start with up to 32 layers and grow on demand. The solver repeats the
+affected direction before adding its contribution, so each ray counts once.
+Exceeding a configured limit still raises an error. Check available memory
+before increasing the reported capacity.
 
 The `edge_accumulation` option controls how the scattering solver counts
 links between nodes. It is independent of the interception selector.
@@ -249,3 +253,45 @@ The comparison scripts accept environment variables for backend selection,
 sample counts, workgroup size, hit capacity, raster tile sizes, edge
 accumulation, and optional TSV output. Always record the resolved backend and
 compare scientific totals with the CPU reference when evaluating a new device.
+
+### Six light simulations on Apple Silicon in v0.4.3
+
+Use the CPU for a single small plant on this machine. For two oil palms,
+the GPU completed the 16-step series faster, including the first cache fill.
+The table reports median seconds per series. Each series starts with an
+empty radiation cache and uses geometry already in memory.
+
+| Scene | Julia triangles | Scattering | ARCHIMED-φ Java | Julia CPU | Julia Metal |
+|:--|--:|:--|--:|--:|--:|
+| Single plant | 196 | Off | 0.00497 | 0.00149 | 0.00813 |
+| Coffee tree | 118,926 | Off | 0.217 | 0.167 | 0.0603 |
+| Two oil palms | 647,900 | Off | 3.51 | 1.99 | 0.679 |
+| Single plant | 196 | On | 0.0262 | 0.00434 | 0.0391 |
+| Coffee tree | 118,926 | On | 1.12 | 0.312 | 0.304 |
+| Two oil palms | 647,900 | On | 92.00 | 7.97 | 5.33 |
+
+Each scene used a periodic plot, 2 cm pixels, 16 sky sectors, the sun on
+the fixed grid and 16 half-hour steps. The inputs come from the
+`archimedlight-benchmark-scenes` artifact (`simple_plant`, `coffee`
+and `elaeis_two_plants`). The benchmark assigns the same optical properties
+to all surfaces, including soil, for a controlled workload. Julia 1.13.3 used four threads on an
+Apple M3 Max with 36 GiB of unified memory. The Metal runs used one pixel
+per tile and synchronized the device before stopping the timer. Both Julia
+backends used the default 512 MiB cache. With scattering enabled, both
+retained all 32 responses for the two palms.
+
+The comparison uses the September 2020 Java distribution with OpenJDK 17,
+one worker for the single plant and four for the larger scenes. Julia
+used 7, 5 and 3 measured repetitions in order of increasing scene size.
+Java used 10, 6 and 3, except for coffee with scattering. That
+case showed substantial variation, so its Java figure pools 18 measurements
+from three batches of six (medians of 3.19, 1.12 and 1.07 s). Warmup,
+loading and file export are excluded.
+
+!!! note "Interpreting the Java comparison"
+    The engines differ in triangulation and scattering. Java drops 52,012
+    zero-area triangles from the palm geometry. For the two palms, cumulative
+    incident NIR agreed within 0.001% at first impact. With scattering,
+    the Julia CPU total was 13.6% lower than Java's. Across all six cases,
+    the largest relative difference between cumulative Julia CPU and Metal
+    energy totals was 0.00002%. Use the Java column for historical timing context.
