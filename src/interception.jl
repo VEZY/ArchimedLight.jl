@@ -2075,6 +2075,58 @@ end
 @inline _projection_pixel_area(options::LightOptions, plotbox) =
     options.toricity ? plotbox.pixel_area : options.pixel_size^2
 
+# Write rotated coordinates directly into the three host arrays for the
+# device. Keep the bounds in Float64, including near pixel boundaries.
+struct _RasterXYZ{A}
+    x::A
+    y::A
+    z::A
+end
+
+@inline function Base.setindex!(dest::_RasterXYZ, q, i)
+    @inbounds begin
+        dest.x[i] = Float32(q[1])
+        dest.y[i] = Float32(q[2])
+        dest.z[i] = Float32(q[3])
+    end
+    return q
+end
+
+function _project_bounds!(target, vertices, used, center, u, v, d, indices)
+    xmin = ymin = Inf
+    xmax = ymax = -Inf
+    @inbounds for k in indices
+        i = used[k]
+        p = vertices[i] - center
+        q = StaticArrays.SVector{3,Float64}(dot(p, u), dot(p, v), dot(p, d))
+        target === nothing || (target[i] = q)
+        xmin = min(xmin, q[1]); xmax = max(xmax, q[1])
+        ymin = min(ymin, q[2]); ymax = max(ymax, q[2])
+    end
+    return (xmin, xmax, ymin, ymax)
+end
+
+# Used vertices are unique and ordered. Tasks write disjoint coordinate
+# ranges and combine only extrema, retaining the original Float64 pitch.
+function _frame_bounds!(target, vertices, workspace, u, v, d)
+    used, center = workspace.used, workspace.center
+    n = length(used)
+    if !(target isa _RasterXYZ || target === nothing)
+        return _project_bounds!(target, vertices, used, center, u, v, d, eachindex(used))
+    end
+    parts = min(Threads.nthreads(:default), n ÷ 65536, 8)
+    if parts < 2
+        return _project_bounds!(target, vertices, used, center, u, v, d, eachindex(used))
+    end
+    bounds = Vector{NTuple{4,Float64}}(undef, parts)
+    Threads.@threads :dynamic for j in 1:parts
+        r = (fld((j-1)*n, parts)+1):fld(j*n, parts)
+        bounds[j] = _project_bounds!(target, vertices, used, center, u, v, d, r)
+    end
+    return (minimum(first, bounds), maximum(x->x[2], bounds),
+            minimum(x->x[3], bounds), maximum(last, bounds))
+end
+
 function _perpendicular_projection_frame!(workspace, vertices, direction, pixel_size, target=workspace.vertices)
     d = StaticArrays.SVector{3,Float64}(direction)
     magnitude = norm(d)
@@ -2092,15 +2144,7 @@ function _perpendicular_projection_frame!(workspace, vertices, direction, pixel_
         u = StaticArrays.SVector{3,Float64}(-dy / h, dx / h, 0.0)
         v = StaticArrays.SVector{3,Float64}(-dz * dx / h, -dz * dy / h, h)
     end
-    xmin = ymin = Inf
-    xmax = ymax = -Inf
-    @inbounds for i in workspace.used
-        p = vertices[i] - workspace.center
-        q = StaticArrays.SVector{3,Float64}(dot(p, u), dot(p, v), dot(p, d))
-        target === nothing || (target[i] = q)
-        xmin = min(xmin, q[1]); xmax = max(xmax, q[1])
-        ymin = min(ymin, q[2]); ymax = max(ymax, q[2])
-    end
+    xmin, xmax, ymin, ymax = _frame_bounds!(target, vertices, workspace, u, v, d)
     px, py = pixel_size, pixel_size * abs(dz)
     ix = floor(Int, xmin / px) - 1
     iy = floor(Int, ymin / py) - 1
@@ -4650,10 +4694,18 @@ function _rastergpu_direction_buffers(
     n_tiles = max(n_tiles, tile_capacity)
     n_tokens = ground === nothing ? n_nodes : n_nodes + length(ground.facets)
     stackless_top_hit = ground === nothing && prepared.upper_hit && tile_size == 1
+    # Direct, first-order bins are depth-major: a smaller projection can use
+    # more layers of the same storage. Start below the safety ceiling on large
+    # grids and replay a direction if it needs more layers.
+    elastic = geometry.projection_workspace !== nothing && !needs_edges &&
+        ground === nothing && !prepared.upper_hit &&
+        tile_size == 1 && isempty(prepared.emitter_nodes) &&
+        _rastergpu_fused_dense_supported(config) && n_tiles >= 65536
+    allocated_depth = elastic ? min(tile_face_capacity, 32) : tile_face_capacity
     tile_candidate_len = _rastergpu_checked_product(
         "RasterGPU tile_faces_dev/tile_unwrapped_i_dev/tile_unwrapped_j_dev",
         Int32,
-        (n_tiles, tile_face_capacity),
+        (n_tiles, allocated_depth),
         config;
         backend_limit=buffer_limit,
         context=_rastergpu_config_context(
@@ -4920,7 +4972,7 @@ function _rastergpu_scene_data(
         # scene domain. The actual direction supplies the exact requested pitch.
         seed = _perpendicular_projection_frame!(geometry.projection_workspace,
             geometry.vertices, StaticArrays.SVector(0.0, 0.0, 1.0),
-            min(plotbox.pix_x, plotbox.pix_y))
+            min(plotbox.pix_x, plotbox.pix_y), nothing)
         plotbox = seed.plotbox
     end
     n_vertices = length(geometry.vertices)
@@ -4937,6 +4989,13 @@ function _rastergpu_scene_data(
     vertex_x = Vector{Float32}(undef, n_vertices)
     vertex_y = similar(vertex_x)
     vertex_z = similar(vertex_x)
+    # The finite fast path only writes indices referenced by a face.
+    workspace = geometry.projection_workspace
+    if workspace !== nothing && length(workspace.used) < n_vertices
+        fill!(vertex_x, 0f0)
+        fill!(vertex_y, 0f0)
+        fill!(vertex_z, 0f0)
+    end
     face_i = Int32[f[1] for f in geometry.faces]
     face_j = Int32[f[2] for f in geometry.faces]
     face_k = Int32[f[3] for f in geometry.faces]
@@ -5142,11 +5201,22 @@ end
 
 function _rastergpu_direction_inputs!(data::RasterGPUSceneData, direction, options::LightOptions, remaining_sectors=())
     geometry = data.prepared.geometry
-    inputs = _projection_raster_inputs(geometry.vertices, geometry.faces, direction,
-        options, geometry.plotbox, geometry.projection_workspace)
+    workspace = geometry.projection_workspace
+    packed = !options.toricity && workspace !== nothing && !(data.backend isa KernelAbstractions.CPU)
+    inputs = if packed
+        target = _RasterXYZ(data.vertex_x_host, data.vertex_y_host, data.vertex_z_host)
+        _perpendicular_projection_frame!(workspace, geometry.vertices, direction, options.pixel_size, target)
+    else
+        _projection_raster_inputs(geometry.vertices, geometry.faces, direction,
+            options, geometry.plotbox, workspace)
+    end
+    if inputs === nothing  # horizontal ray
+        inputs = (; vertices=geometry.vertices, direction, plotbox=geometry.plotbox)
+        packed = false
+    end
     _rastergpu_grow_direction_buffers!(data, inputs.plotbox, options.pixel_size, remaining_sectors)
     if !options.toricity || geometry.projection_workspace !== nothing
-        _rastergpu_pack_vertices!(data.vertex_x_host, data.vertex_y_host, data.vertex_z_host, inputs.vertices)
+        packed || _rastergpu_pack_vertices!(data.vertex_x_host, data.vertex_y_host, data.vertex_z_host, inputs.vertices)
         KernelAbstractions.copyto!(data.backend, data.vertex_x_dev, data.vertex_x_host)
         KernelAbstractions.copyto!(data.backend, data.vertex_y_dev, data.vertex_y_host)
         KernelAbstractions.copyto!(data.backend, data.vertex_z_dev, data.vertex_z_host)
@@ -5175,9 +5245,13 @@ function _rastergpu_throw_on_overflow!(data::RasterGPUSceneData)
     iszero(only(data.overflow_host)) && return nothing
     resize!(data.counts_host, length(data.counts_dev))
     copyto!(data.counts_host, data.counts_dev)
-    pixel = findfirst(>(data.max_hits_per_pixel), data.counts_host)
-    observed_count = Int(data.counts_host[pixel])
-    max_count, max_pixel = findmax(data.counts_host)
+    _rastergpu_hit_limit_error(data, data.counts_host)
+end
+
+function _rastergpu_hit_limit_error(data, counts)
+    pixel = findfirst(>(data.max_hits_per_pixel), counts)
+    observed_count = Int(counts[pixel])
+    max_count, max_pixel = findmax(counts)
     error(
         "RasterGPU max_hits_per_pixel=$(data.max_hits_per_pixel) exceeded for pixel $pixel. " *
         "Observed $observed_count hits at that pixel; observed_max_hits_per_pixel=$(Int(max_count)) " *
@@ -5190,6 +5264,10 @@ function _rastergpu_throw_on_tile_overflow!(data::RasterGPUSceneData)
     iszero(only(data.tile_overflow_host)) && return nothing
     resize!(data.tile_counts_host, length(data.tile_counts_dev))
     copyto!(data.tile_counts_host, data.tile_counts_dev)
+    _rastergpu_tile_limit_error(data)
+end
+
+function _rastergpu_tile_limit_error(data)
     tile = findfirst(>(data.tile_face_capacity), data.tile_counts_host)
     observed_count = Int(data.tile_counts_host[tile])
     max_count, max_tile = findmax(data.tile_counts_host)
@@ -5249,6 +5327,36 @@ function _rastergpu_accumulate_sky!(visible_sum, data, buffer, sector)
     _accumulate_scaled!(visible_sum, counts, scale)
 end
 
+# Retry before the caller can consume a partial set of pixels. Counts still
+# include *every* covered face, even when the candidate buffer was too small.
+function _rastergpu_expand_bins!(data, n_tiles, depth)
+    depth >= data.tile_face_capacity && return false
+    copyto!(data.tile_overflow_host, data.tile_overflow_dev)
+    iszero(only(data.tile_overflow_host)) && return false
+    resize!(data.tile_counts_host, length(data.tile_counts_dev))
+    copyto!(data.tile_counts_host, data.tile_counts_dev)
+    observed = Int(maximum(data.tile_counts_host))
+    observed > data.tile_face_capacity && _rastergpu_tile_limit_error(data)
+    # In direct bins each candidate is one hit. Report the configured hit
+    # ceiling before attempting a larger allocation that would be unusable.
+    observed > data.max_hits_per_pixel && _rastergpu_hit_limit_error(data, data.tile_counts_host)
+    observed > depth || error("Inconsistent RasterGPU candidate overflow")
+    backend = data.backend
+    len = _rastergpu_checked_product("RasterGPU expanded bins", Int32,
+        (n_tiles, observed), data.config; backend_limit=_rastergpu_backend_max_buffer_length(backend))
+    bytes = _rastergpu_device_buffer_bytes(Int32, len)
+    _rastergpu_backend_maybe_collect(backend)
+    _rastergpu_check_total_allocation_bytes(
+        ["tile_faces_dev" => bytes, "tile_unwrapped_i_dev" => bytes], data.config;
+        memory_info=_rastergpu_backend_memory_info(backend),
+        context=_rastergpu_config_context(data.config; n_tiles, tile_face_capacity=observed))
+    tokens = _rastergpu_allocate(backend, Int32, len)
+    heights = _rastergpu_allocate(backend, Int32, len)
+    data.tile_faces_dev = tokens
+    data.tile_unwrapped_i_dev = heights
+    return true
+end
+
 function _rastergpu_project_direction!(
     data::RasterGPUSceneData,
     direction,
@@ -5261,6 +5369,7 @@ function _rastergpu_project_direction!(
     # Finite projections rotate the raster, but facet normals stay in world coordinates.
     world_direction = data.opaque === nothing ? nothing :
         (Float32(direction[1]), Float32(direction[2]), Float32(direction[3]))
+    source_direction = direction
     direction = _rastergpu_direction_inputs!(data, direction, options, remaining_sectors)
     plotbox = data.active_plotbox
     n_faces = length(geometry.faces)
@@ -5282,12 +5391,14 @@ function _rastergpu_project_direction!(
              (plotbox.nx % data.tile_size == 0 && plotbox.ny % data.tile_size == 0))
         direct = _rastergpu_direct_bins(data) || (use_top_hit_kernel && data.tile_size == 1)
 
+        capacity = direct ? min(data.tile_face_capacity, length(data.tile_faces_dev) ÷ n_tiles) :
+            data.tile_face_capacity
         params = RasterGPUProjectionParams(
             Float32(direction[1]), Float32(direction[2]), Float32(direction[3]),
             Float32(plotbox.origin_x), Float32(plotbox.origin_y),
             Float32(plotbox.pix_x), Float32(plotbox.pix_y), Float32(plotbox.pixel_area),
             plotbox.nx, plotbox.ny, n_tiles_x, n_tiles_y, data.tile_size,
-            data.tile_face_capacity, options.toricity, options.area_ratio,
+            capacity, options.toricity, options.area_ratio,
             data.max_hits_per_pixel, n_nodes, accumulate_dense_edges, data.sort_by_face,
         )
         face_tokens = data.sort_by_face ? data.face2node_index_dev : nothing
@@ -5414,7 +5525,16 @@ function _rastergpu_project_direction!(
             Float32(plotbox.pixel_area), options.area_ratio; ndrange=length(data.visible_counts_dev))
         KernelAbstractions.synchronize(data.backend)
         if direct || use_top_hit_kernel
-            _rastergpu_throw_on_tile_overflow!(data)
+            if capacity < data.tile_face_capacity
+                # One replay suffices. The exact maximum for this direction is
+                # known, and no energy or scattering edges have been accumulated.
+                if _rastergpu_expand_bins!(data, n_tiles, capacity)
+                    return _rastergpu_project_direction!(data, source_direction, options;
+                        accumulate_dense_edges, sky_area, remaining_sectors)
+                end
+            else
+                _rastergpu_throw_on_tile_overflow!(data)
+            end
             use_top_hit_kernel || _rastergpu_throw_on_overflow!(data)
         end
     else
@@ -5762,15 +5882,25 @@ function _compute_first_order(
     emitter_escaped_power_nir = zeros(Float64, length(geometry.node_ids))
     hits_per_node = zeros(Int, length(geometry.node_ids))
 
+    # Project independent directions in parallel only on substantial meshes.
+    workers = min(12, cld(length(geometry.faces), 100_000))
+    fronts = _cpu_fast_sectors(prepared, turtle, options, workers)
     for (k, sector) in enumerate(turtle.sectors)
-        projection = _prepared_direction_projection(prepared, sector.direction, options)
-        visible_area = _first_order_visible_area(prepared, projection,
-            sector.direction, options, opaque_ground)
-        if sky_sum !== nothing
-            _accumulate_projected_sky!(sky_sum, sector, visible_area, projection,
-                prepared, options, sky_scratch)
+        if fronts === nothing
+            projection = _prepared_direction_projection(prepared, sector.direction, options)
+            visible_area = _first_order_visible_area(prepared, projection,
+                sector.direction, options, opaque_ground)
+            if sky_sum !== nothing
+                _accumulate_projected_sky!(sky_sum, sector, visible_area, projection,
+                    prepared, options, sky_scratch)
+            end
+            _accumulate_projection_hits!(hits_per_node, projection, geometry)
+        else
+            visible_area = fronts[k].visible
+            hits_per_node .+= fronts[k].hits
+            sky_sum === nothing || _accumulate_projected_sky!(sky_sum, sector, visible_area,
+                nothing, prepared, options, nothing)
         end
-        _accumulate_projection_hits!(hits_per_node, projection, geometry)
 
         par_flux = fluxes.par[k]
         nir_flux = options.nir_interception ? fluxes.nir[k] : 0.0
