@@ -81,3 +81,37 @@ end
         @test AL._cpu_fast_sectors(prepared, turtle, unsupported, 1) === nothing
     end
 end
+
+@testitem "Finite sectors agree across front, reusable and independent hit storage" tags=[:fast, :finite_projection] setup=[HelperModule] begin
+    AL = ArchimedLight
+    scene = HelperModule._synthetic_horizontal_scene([
+        (x0=0., x1=1., y0=0., y1=1., z=z, group=group, type="plate")
+        for (z, group) in ((0., "plant"), (0.25, "sensor"), (0.5, "plant"), (0.75, "sensor"))
+    ])
+    models = HelperModule._virtual_sensor_models()
+    turtle = AL.TurtleGrid([
+        AL.TurtleSector(1, (0., 0., 1.), 0.6, :sky),
+        AL.TurtleSector(2, (0.6, 0., 0.8), 0.4, :sky),
+        AL.TurtleSector(3, (0., 0., 1.), 1., :sun),
+    ])
+    flux = AL.DirectionalFluxes([1, 2, 3], [10., 20., 80.], [25., 35., 60.])
+    fast = AL.LightOptions(toricity=false, scattering=false, pixel_size=0.037,
+        cache_radiation=false, cache_pixel_table=false)
+    # Scattering needs the full stack. Compare only the first order, before
+    # either band has been redistributed.
+    full = AL.LightOptions(fast; scattering=true)
+    independent = AL.LightOptions(full; pixel_hit_stack_mode=AL.VectorPixelHitStack)
+    prepare(opt) = AL._prepare_interception_data(scene, models, opt)
+    @test AL._cpu_fast_sectors(prepare(fast), turtle, fast, 1) !== nothing
+    @test AL._cpu_fast_sectors(prepare(full), turtle, full, 1) === nothing
+    @test AL._raster_hit_workspace(prepare(full), full, nothing) !== nothing
+    @test AL._raster_hit_workspace(prepare(independent), independent, nothing) === nothing
+    solve(opt) = AL._compute_first_order(prepare(opt), turtle, flux, opt)
+    reference = solve(independent)
+    for result in (solve(fast), solve(full))
+        @test result.hits_per_node == reference.hits_per_node
+        @test result.projected_area_per_node == reference.projected_area_per_node
+        @test result.incident_power.par == reference.incident_power.par
+        @test result.incident_power.nir == reference.incident_power.nir
+    end
+end
