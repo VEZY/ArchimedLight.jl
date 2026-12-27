@@ -480,9 +480,13 @@ ArchimedLight.run_light_series(cache, meteo)
 
 `prepare_light_cache` uses a tiered policy internally:
 
-- `:full` keeps all seen turtle responses in memory
+- `:full` retains fixed-grid responses within the memory budget
 - `:partial` keeps a bounded LRU cache for large moving-sun series
 - `:topology_fallback` reuses prepared geometry/topology only when a full-response cache would be too large or unsupported
+
+For a `LightSimulation`, use `cache_summary(sim).cached_full_response_sector_count`
+to check how many scattering responses are available for reuse. Each cached
+sector and waveband pair counts once.
 
 ## Scene Attachment Helpers
 
