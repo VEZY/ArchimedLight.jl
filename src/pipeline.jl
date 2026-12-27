@@ -3246,8 +3246,11 @@ function _cached_scattering_graph!(
 end
 
 function _scattering_device_cache_snapshot(graph::ScatteringTransferGraph)
+    previous_dense = graph.dense[]
     dense = _dense_scattering_graph(graph)
     return (
+        graph=graph,
+        previous_dense=previous_dense,
         dense=dense,
         static_cache=copy(dense.static.device_cache),
         graph_cache=copy(dense.device_cache),
@@ -3259,15 +3262,46 @@ function _restore_scattering_device_caches!(snapshot)
     merge!(snapshot.dense.static.device_cache, snapshot.static_cache)
     empty!(snapshot.dense.device_cache)
     merge!(snapshot.dense.device_cache, snapshot.graph_cache)
+    snapshot.graph.dense[] = snapshot.previous_dense
     return nothing
+end
+
+# A failing solver may already have uploaded buffers. Roll them back so a
+# retry cannot mistake them for storage charged by an earlier successful solve.
+function _solve_with_device_snapshot(solve, graph::ScatteringTransferGraph)
+    snapshot = _scattering_device_cache_snapshot(graph)
+    try
+        return solve(), snapshot
+    catch
+        _restore_scattering_device_caches!(snapshot)
+        rethrow()
+    end
+end
+
+function _scattering_retained_bytes(entry::TurtleLightCacheEntry, snapshot, response)
+    # The two device dictionaries only grow by get! during a solve. Recount
+    # shared storage on the first upload of a band or a lazy graph build.
+    dense = snapshot.dense
+    if entry.scattering_graph !== snapshot.graph ||
+       snapshot.previous_dense === nothing ||
+       length(dense.static.device_cache) != length(snapshot.static_cache) ||
+       length(dense.device_cache) != length(snapshot.graph_cache)
+        return _turtle_cache_entry_retained_bytes(entry)
+    end
+    # Sector slots and their metadata are preallocated. Only a fresh PAR/NIR
+    # vector survives the solve, matching the deduction when the sun moves.
+    response === nothing && return entry.resident_bytes
+    isempty(response) && return _turtle_cache_entry_retained_bytes(entry)
+    return entry.resident_bytes + Base.summarysize(response)
 end
 
 function _commit_cached_entry_growth!(
     cache::LightSimulationCache,
     entry::TurtleLightCacheEntry,
     device_snapshot,
+    response::Union{Nothing,Vector{Float64}}=nothing,
 )
-    retained_bytes = _turtle_cache_entry_retained_bytes(entry)
+    retained_bytes = _scattering_retained_bytes(entry, device_snapshot, response)
     additional_bytes = max(retained_bytes - entry.resident_bytes, 0)
     cache.mode == :partial &&
         _evict_cache_entries!(cache, additional_bytes; protect_key=entry.key)
@@ -3422,23 +3456,25 @@ function _ensure_sector_band_cache!(
     graph = _cached_scattering_graph!(cache, entry)
     backend = _cached_scattering_backend(cache)
     if (band_u == "PAR" || band_u == "NIR") && graph.node_ids == geometry.node_ids
-        device_snapshot = _scattering_device_cache_snapshot(graph)
         initial_power = _sector_band_initial_vector(entry.responses_cache, sector_idx, band_u)
         coeff_by_node = band_u == "NIR" ? graph.coeff_nir_by_node : graph.coeff_par_by_node
         default_coeff = band_u == "NIR" ? graph.default_coeff_nir : graph.default_coeff_par
-        dense, it, conv = _compute_scattering_band_dense(
-            graph,
-            initial_power,
-            options,
-            backend;
-            band=band_u,
-            default_coeff=default_coeff,
-            coeff_by_node=coeff_by_node,
-        )
+        result, device_snapshot = _solve_with_device_snapshot(graph) do
+            _compute_scattering_band_dense(
+                graph,
+                initial_power,
+                options,
+                backend;
+                band=band_u,
+                default_coeff=default_coeff,
+                coeff_by_node=coeff_by_node,
+            )
+        end
+        dense, it, conv = result
         target[sector_idx] = dense
         iterations[sector_idx] = it
         converged[sector_idx] = conv
-        if !_commit_cached_entry_growth!(cache, entry, device_snapshot)
+        if !_commit_cached_entry_growth!(cache, entry, device_snapshot, dense)
             target[sector_idx] = nothing
             iterations[sector_idx] = 0
             converged[sector_idx] = true
@@ -3460,8 +3496,7 @@ function _ensure_sector_band_cache!(
         emitter_band_par=nothing,
         emitter_band_nir=nothing,
     )
-    device_snapshot = _scattering_device_cache_snapshot(graph)
-    result =
+    result, device_snapshot = _solve_with_device_snapshot(graph) do
         compute_scattering_band(
             graph,
             first,
@@ -3469,6 +3504,7 @@ function _ensure_sector_band_cache!(
             backend=backend,
             band=band_u,
         )
+    end
     _commit_cached_entry_growth!(cache, entry, device_snapshot)
     dense = _dense_vector_from_node_values(result.added_power_per_node, geometry)
     # Custom wavebands are intentionally transient: their unbounded key space
@@ -3493,18 +3529,19 @@ function _assemble_cached_scattering(
     if entry.responses_cache.emitter_transfer !== nothing
         first = _combine_sector_responses(entry.responses_cache, fluxes)
         graph = _cached_scattering_graph!(cache, entry)
-        device_snapshot = _scattering_device_cache_snapshot(graph)
-        result = _compute_scattering_with_flags(
-            cache.scene,
-            cache.models,
-            entry.turtle,
-            first,
-            options;
-            mode=cache.scattering_mode,
-            backend=_cached_scattering_backend(cache),
-            nir_scattering=nir_scattering,
-            scattering_graph=graph,
-        )
+        result, device_snapshot = _solve_with_device_snapshot(graph) do
+            _compute_scattering_with_flags(
+                cache.scene,
+                cache.models,
+                entry.turtle,
+                first,
+                options;
+                mode=cache.scattering_mode,
+                backend=_cached_scattering_backend(cache),
+                nir_scattering=nir_scattering,
+                scattering_graph=graph,
+            )
+        end
         _commit_cached_entry_growth!(cache, entry, device_snapshot)
         return result
     end
@@ -3595,15 +3632,16 @@ function _compute_extra_band_light_cached(
                 )
                 if any(!iszero, values(emitter_power))
                     graph = _cached_scattering_graph!(cache, entry)
-                    device_snapshot = _scattering_device_cache_snapshot(graph)
-                    band_result = compute_scattering_band(
-                        graph,
-                        first_band,
-                        cache.options;
-                        mode=cache.scattering_mode,
-                        backend=_cached_scattering_backend(cache),
-                        band=band,
-                    )
+                    band_result, device_snapshot = _solve_with_device_snapshot(graph) do
+                        compute_scattering_band(
+                            graph,
+                            first_band,
+                            cache.options;
+                            mode=cache.scattering_mode,
+                            backend=_cached_scattering_backend(cache),
+                            band=band,
+                        )
+                    end
                     _commit_cached_entry_growth!(cache, entry, device_snapshot)
                     band_result.added_power_per_node
                 else
