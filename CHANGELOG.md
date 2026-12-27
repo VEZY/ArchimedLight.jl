@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Reuse CPU hit buffers across directions in finite scenes with full
+  intersection stacks. Automatic storage allocates blocks of 16 adjacent
+  pixels as needed and indexes individual occupied pixels on large grids.
+  Standalone projections keep independent storage.
+
 ## v0.4.2
 
 ### Changed

@@ -336,7 +336,10 @@ function _config_ground_spec(models::LightModels)
 end
 
 function _scene_has_group_type(scene::PlantGeom.SceneGeometry, group::AbstractString, type::AbstractString)
-    any(nid -> _scene_group(scene, nid, "") == group && _scene_type(scene, nid, "") == type, keys(scene.nodes))
+    # Resolve inherited groups in one MTG traversal, including when no ground exists.
+    ids = keys(scene.nodes)
+    groups, types = _scene_group_type_maps(scene, ids)
+    return any(nid -> groups[nid] == group && types[nid] == type, ids)
 end
 
 function _materialize_paving!(
