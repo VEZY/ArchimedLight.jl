@@ -165,6 +165,124 @@ The interactive comparison does not evaluate sky forcing, first-order
 interception, artificial emitters, GPU hardware, or spatial variations of
 radiance within an object.
 
+## Monte Carlo validation on periodic scenes
+
+How much of the error comes from interception, and how much from repeated
+scattering? We compared the CPU rasterizer with a continuous-direction ray
+tracer using the same triangles and 16-sector illumination. Both models
+redistribute light uniformly over the receiving object at each bounce.
+
+- **From the sky**, the tracer starts at uniform positions over the plot. This
+  checks interception and all subsequent exchanges together.
+- **With a shared first hit**, it starts from ArchimedLight's intercepted energy
+  per object. This isolates the scattering calculation.
+
+Each comparison uses five million trajectories per scene. The tracer samples
+directions in proportion to the cosine of the outgoing angle to the surface
+normal. It computes its own intersections, including periodic neighbours.
+We check the tracer against analytical values for transfer between
+aligned unit squares and for escape under uniform radiance.
+
+### Angular resolution and cost
+
+The four historical cases assign a NIR scattering coefficient of 0.90 to all
+objects, including translucent ground. Three additional cases use opaque
+ground with a coefficient of 0.30. The ground height and tiling change too.
+These choices test numerical behaviour under different optical conditions.
+
+The table reports signed relative errors in **total incident NIR with a shared
+first hit**. Negative values mean ArchimedLight underestimates the reference.
+The 16-direction case uses the historical benchmark's stopping ratio of 1%.
+All other columns use 0.1%.
+
+| Scene | Ground | 16 | 46 | 64 rings | 64 Fibonacci | MC 95% half-width |
+|:--|:--|--:|--:|--:|--:|--:|
+| Single plant | Translucent | −0.48% | −0.15% | +0.08% | −0.02% | ±0.019% |
+| Wheat | Translucent | −0.99% | −0.02% | −0.31% | −0.15% | ±0.044% |
+| Coffee | Translucent | −2.48% | +1.34% | −0.49% | −0.24% | ±0.066% |
+| Two palms | Translucent | −2.01% | +1.35% | −0.02% | −0.12% | ±0.055% |
+| Single plant | Opaque | −0.38% | −0.14% | +0.03% | −0.04% | ±0.014% |
+| Wheat | Opaque | −0.97% | −0.18% | −0.41% | −0.21% | ±0.032% |
+| Coffee | Opaque | −2.55% | +1.52% | −0.61% | −0.25% | ±0.061% |
+
+The half-widths describe Monte Carlo sampling uncertainty only. Total
+incident NIR counts every visit to vegetation and ground. With the shared
+first hit, the reference gives 6.68 GJ for the palm scene, compared with
+6.55 GJ using 16 directions. The historical difference of 13.6% between
+Java and Julia therefore overstates Julia's discrepancy from this
+Lambertian reference.
+
+The 64-direction grids have different geometries. The experimental rings
+sample four midpoints in the cosine of zenith and 16 azimuth midpoints per
+ring. The built-in 64-sector grid uses Fibonacci directions. To isolate
+scattering, the experiment keeps the same 16 illuminated sectors and adds
+46 or 64 scattering-only directions. Changing `turtle_sectors` in a normal
+run also changes illumination. The usual value is 46.
+
+Times below cover all 16 half-hours on an Apple M3 Max with four Julia
+threads. Each cell gives median seconds with an **empty / reused** cache
+over three repetitions. The experiment excludes loading and compilation
+but includes the extra projections needed to keep illumination fixed.
+
+| Scene | 16 at 1% | 46 at 0.1% | 64 rings at 0.1% | 64 Fibonacci at 0.1% |
+|:--|--:|--:|--:|--:|
+| Coffee | 0.30 / 0.028 | 0.97 / 0.028 | 1.15 / 0.025 | 1.31 / 0.032 |
+| Coffee, opaque ground | 0.89 / 0.031 | 3.28 / 0.025 | 3.98 / 0.068 | 4.64 / 0.028 |
+| Two palms | 7.50 / 0.200 | 29.69 / 0.234 | 33.41 / 0.232 | 52.80 / 0.215 |
+
+These runs allow 4 GiB of cache. The palm case retains about 470 MiB
+with 16 directions, 1.56 GiB with the rings and 1.65 GiB with Fibonacci.
+The default cache limit is at most 512 MiB. Check the memory budget
+before assuming that responses can be reused.
+
+### What changes the result?
+
+The stopping ratio limits the last computed scattering order. It does not
+control the error from pixels or directions. On the palms, tightening it
+from 1% to 0.1% with the 64 rings changes the NIR error from −0.75% to
+−0.02%. At 0.01% the error reaches +0.06%. The three thresholds took 18,
+28 and 38 iterations respectively in the slowest sector. The tighter
+thresholds used a cap of 100 to avoid stopping at the default 20.
+
+A small error in the whole scene can conceal sizeable local discrepancies.
+For coffee over opaque ground, with 46 directions and a 0.1% threshold,
+the total NIR error is +0.02% from the sky but +1.52% with a shared first
+hit. The initial underestimation offsets a scattering overestimation.
+For the same ground under the single plant, Fibonacci 64 at 0.1% gives
+−0.19% for the whole scene from the sky and −5.81% for vegetation alone.
+Check the quantity that matters for your model.
+
+On the coffee scene with translucent ground, the tracer intercepts 47.01%
+of incoming energy on vegetation at first contact. The rasterizer with
+area correction gives 45.81% at 2 cm and 46.74% at 1 cm. The analytic
+periodic test also exposes a discretization error under oblique light.
+With 75% cover, the first-hit error falls from −0.200 to −0.050 percentage
+points as resolution increases from 32 to 128 pixels per metre. A strip
+crossing the periodic boundary can lose one pixel row when negative
+scanline coordinates are rounded before wrapping. Check convergence with
+pixel size independently of the scattering threshold.
+
+### Does pixel size matter for vegetation?
+
+For the six smaller cases we also repeated the entire calculation at
+1 cm, keeping the illumination, Fibonacci 64, area correction and the
+0.1% threshold fixed. From the sky, the mean absolute relative error on
+vegetation fell from 3.36% to 0.83% for NIR and from 2.41% to 0.54% for PAR.
+The corresponding NIR error for the whole scene fell from 0.74% to 0.20%.
+These are unweighted means across the six cases. The finer runs were
+used only to check accuracy.
+
+### Reproducing the study
+
+The [validation scripts](https://github.com/VEZY/ArchimedLight.jl/tree/main/validation/monte_carlo)
+include the Monte Carlo tracer and the full experiment. The
+[recorded tables](https://github.com/VEZY/ArchimedLight.jl/tree/main/validation/monte_carlo/results)
+also give PAR, added incidence, vegetation, soil, absorption, first
+interception and Monte Carlo uncertainty. The regular tests check the
+closed-form periodic case. The large runs are optional. These numerical
+tests use prescribed geometry, illumination and material coefficients.
+Field validation requires independent measurements of those quantities.
+
 ## Automated regression tests
 
 The normal test suite also compares all four scenes with this independent
