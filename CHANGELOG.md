@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.4.3
 
 ### Changed
 
@@ -8,6 +8,21 @@
   intersection stacks. Automatic storage allocates blocks of 16 adjacent
   pixels as needed and indexes individual occupied pixels on large grids.
   Standalone projections keep independent storage.
+- Process independent sky sectors in parallel for eligible finite CPU scenes.
+  Preserve the order of sector accumulation and the visibility of sensors.
+  Other scenes continue to use the general projector.
+- Grow GPU face buffers on demand for large eligible finite projections.
+  Retry a direction before accumulating its result and preserve the configured
+  hit and tile capacity limits.
+- Resolve inherited scene attributes in one traversal when checking for
+  existing ground and summarizing scene objects.
+
+### Fixed
+
+- Count retained scattering responses incrementally and prioritize PAR and
+  NIR answers over reusable GPU buffers. Large fixed skies can now reuse
+  responses that fit the cache even when a persistent device upload would
+  exceed the memory budget. The default limit remains 512 MiB.
 
 ## v0.4.2
 

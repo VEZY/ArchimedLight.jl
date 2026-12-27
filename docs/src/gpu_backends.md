@@ -165,8 +165,12 @@ After editing a tree, rebuild the geometry and call `update_scene!(sim, scene)`.
 ground requires this stack even for first-order light. `tile_size` and
 `tile_face_capacity` control face binning. For projections that need only
 the uppermost hit, use `top_hit_tile_size` and `top_hit_tile_face_capacity`.
-A tile or stack overflow raises an error. Increase the reported capacity
-and check available memory before retrying.
+For large finite scenes, the GPU can allocate fewer layers than the
+configured limit. Eligible first-order projections with one pixel per tile
+start with up to 32 layers and grow on demand. The solver repeats the
+affected direction before adding its contribution, so each ray counts once.
+Exceeding a configured limit still raises an error. Check available memory
+before increasing the reported capacity.
 
 The `edge_accumulation` option controls how the scattering solver counts
 links between nodes. It is independent of the interception selector.
