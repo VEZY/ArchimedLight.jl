@@ -1380,7 +1380,7 @@ function _scene_type_from_mtg_node(node, default="")
     isempty(s) ? default : s
 end
 
-function _scene_group_type_maps(scene::PlantGeom.SceneGeometry, node_ids)
+function _scene_group_type_maps(scene::PlantGeom.SceneGeometry, node_ids; object_values=nothing)
     node_group = Dict{Int,String}()
     node_type = Dict{Int,String}()
     wanted = Set{Int}(Int(nid) for nid in node_ids)
@@ -1404,6 +1404,7 @@ function _scene_group_type_maps(scene::PlantGeom.SceneGeometry, node_ids)
             if nid in wanted
                 node_group[nid] = group
                 node_type[nid] = _scene_type_from_mtg_node(node, "")
+                object_values === nothing || _node_metadata_object_value!(object_values, node)
             end
             return nothing
         end

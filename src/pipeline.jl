@@ -2594,10 +2594,14 @@ function check_scene(scene::PlantGeom.SceneGeometry)
 end
 
 function _missing_model_pairs(scene::PlantGeom.SceneGeometry, models::LightModels)
-    missing = Set{Tuple{String,String}}()
-    ignored = _ignored_group_types(models)
     node_ids = unique(scene.face2node)
     node_group, node_type = _scene_group_type_maps(scene, node_ids)
+    return _missing_model_pairs(node_ids, models, node_group, node_type)
+end
+
+function _missing_model_pairs(node_ids, models::LightModels, node_group, node_type)
+    missing = Set{Tuple{String,String}}()
+    ignored = _ignored_group_types(models)
     ignored_nodes = _ignored_node_ids(node_ids, node_group, node_type, ignored)
     for nid in node_ids
         nid in ignored_nodes && continue
@@ -2672,10 +2676,13 @@ function summarize_scene(scene::PlantGeom.SceneGeometry; models=nothing)
     for nid in scene.face2node
         face_counts[nid] = get(face_counts, nid, 0) + 1
     end
-    for (nid, node) in scene.nodes
-        group = _scene_group(scene, nid, "")
-        type_name = _scene_type(scene, nid, "")
-        object_id = _scene_object_id(scene, nid, -1)
+    object_values = Dict{Int,Any}()
+    groups, types = _scene_group_type_maps(scene, keys(scene.nodes); object_values)
+    all_object_ids = Set{Int}()
+    for nid in keys(scene.nodes)
+        group, type_name = groups[nid], types[nid]
+        object_id = _as_int_or_default(get(object_values, nid, nothing), -1)
+        object_id > 0 && push!(all_object_ids, object_id)
         key = (group, type_name)
         current = get(buckets, key, (nodes=0, faces=0, area=0.0, object_ids=Set{Int}()))
         object_ids = current.object_ids
@@ -2701,17 +2708,13 @@ function summarize_scene(scene::PlantGeom.SceneGeometry; models=nothing)
             ),
         )
     end
-    missing = models === nothing ? Tuple{String,String}[] : _missing_model_pairs(scene, prepare_models(models))
+    missing = models === nothing ? Tuple{String,String}[] :
+        _missing_model_pairs(collect(keys(face_counts)), prepare_models(models), groups, types)
     warnings = String[]
     scene.scene_xy_bounds === nothing && push!(warnings, "Scene has no XY domain. Pass `domain=` to `PlantGeom.make_scene` or `scene_xy_bounds=` to `PlantGeom.prepare_scene`.")
     isempty(scene.nodes) && push!(warnings, "Scene has no geometric nodes.")
     domain = scene.scene_xy_bounds === nothing ? nothing : Tuple(Float64(v) for v in scene.scene_xy_bounds)
-    object_ids = Set{Int}()
-    for nid in keys(scene.nodes)
-        object_id = _scene_object_id(scene, nid, -1)
-        object_id > 0 && push!(object_ids, object_id)
-    end
-    return SceneSummary(domain, length(scene.nodes), length(scene.face2node), length(object_ids), group_types, missing, warnings)
+    return SceneSummary(domain, length(scene.nodes), length(scene.face2node), length(all_object_ids), group_types, missing, warnings)
 end
 
 function _meteo_rows_and_indices_for_check(
