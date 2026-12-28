@@ -261,8 +261,8 @@ end
         leaves = filter(row -> row.type == "Leaf", rows)
         @test length(buds) == length(leaves) == 2
         # The opaque longwave view is independent of sun position, transparency
-        # and irradiance. With a single zenith sector its unshaded value is 2.
-        @test all(row -> row.sky_fraction ≈ 2.0, leaves)
+        # and irradiance. CSV reconstruction also bounds the raw zenith value of 2.
+        @test all(row -> row.sky_fraction == 1.0, leaves)
         @test all(row -> ismissing(row.light_vector_z), leaves)
         @test all(row -> iszero(row.sky_fraction), buds)
         @test first(buds).light_vector_z ≈ 1.0

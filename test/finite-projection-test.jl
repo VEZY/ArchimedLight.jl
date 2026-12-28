@@ -198,6 +198,19 @@ end
     end
 end
 
+@testitem "Sky fractions are bounded after area normalization" tags = [:fast, :sky_fraction] setup = [HelperModule] begin
+    scene = HelperModule._synthetic_horizontal_scene([
+        (x0=0.0, x1=2.0, y0=0.0, y1=1.0, z=0.0),
+        (x0=0.0, x1=0.5, y0=0.0, y1=1.0, z=1.0),
+        (x0=0.0, x1=1.0, y0=0.0, y1=1.0, z=2.0),
+    ])
+    # A visible area above 1 m² can still represent a partial view.
+    visible = [1.5, 0.75, -eps()]
+    fractions = ArchimedLight._sky_fraction_by_node(scene, [1, 2, 3], visible)
+    @test fractions == Dict(1 => 0.75, 2 => 1.0, 3 => 0.0)
+    @test visible == [1.5, 0.75, -eps()]
+end
+
 @testitem "Finite sky visibility remains geometric under zero forcing" tags = [:synthetic, :fast, :finite_projection, :sky_fraction] setup = [HelperModule] begin
     AL = ArchimedLight
     scene = HelperModule._synthetic_horizontal_scene([
@@ -213,8 +226,9 @@ end
         step = AL.run_light(simulation, sky; step_duration_seconds=1.0)
         @test all(iszero, values(step.first_order.incident_power.par))
         @test all(iszero, values(step.first_order.incident_power.nir))
-        expected = sum(2 * sector.weight * sector.direction[3] for sector in step.turtle.sectors)
-        @test isapprox(step.sky_fraction[1], expected; atol=2e-6)
+        raw = sum(2 * sector.weight * sector.direction[3] for sector in step.turtle.sectors)
+        @test raw > 1.0
+        @test step.sky_fraction[1] == 1.0
     end
 end
 
@@ -241,7 +255,7 @@ end
             step = solve(scene, models, options)
             expected = sum(2 * s.weight * abs(sum(normal .* s.direction))
                 for s in step.turtle.sectors if s.source == :sky)
-            @test step.sky_fraction[1] ≈ expected atol=0.02
+            @test step.sky_fraction[1] ≈ min(expected, 1.0) atol=0.02
             @test step.sky_fraction[1] ≈ 1.0 atol=0.04
         end
         scene = H._synthetic_quad_scene([horizontal, upper])
@@ -251,9 +265,10 @@ end
         disabled_step = solve(scene, translucent, AL.LightOptions(zenith; include_sky_fraction=false))
         @test translucent_step.sky_fraction == opaque_step.sky_fraction
         @test opaque_step.sky_fraction[1] == 0.0
-        @test opaque_step.sky_fraction[2] ≈ 2.0
+        @test opaque_step.sky_fraction[2] == 1.0
         @test disabled_step.sky_fraction === nothing
         @test disabled_step.first_order.incident_power.par == translucent_step.first_order.incident_power.par
+        @test disabled_step.first_order.incident_power.nir == translucent_step.first_order.incident_power.nir
     end
 end
 

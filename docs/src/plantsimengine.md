@@ -239,13 +239,13 @@ excluded. When several components map to one organ, the model publishes
 their mesh-area-weighted mean. Monteith uses the published value for longwave
 exchange.
 
-Check both `pixel_size` and the sky grid before coupling small leaves to
-Monteith. The adapter passes the [sky-view factor](outputs.md#longwave-sky-view-factor)
-through without clipping. With only a zenith sector, an exposed horizontal
-triangle of area 0.5 m² sampled by 210 pixels of side 5 cm gives
-`2 × 210 × 0.05² / 0.5 = 2.1`. Setting `area_ratio=true` gives 2 in this
-example. The correction removes the area error here, but one direction
-still gives a poor approximation to the hemisphere.
+ArchimedLight bounds each component's [sky-view factor](outputs.md#longwave-sky-view-factor)
+to `[0, 1]` before the adapter takes the area-weighted mean for the organ.
+For example, with only a zenith sector, an exposed horizontal triangle of
+area 0.5 m² sampled by 210 pixels of side 5 cm gives a raw estimate of
+`2 × 210 × 0.05² / 0.5 = 2.1`. Setting `area_ratio=true` gives 2.
+Both estimates contribute a fraction of 1 to the organ mean. Check convergence
+with both a finer sky grid and smaller pixels before coupling to Monteith.
 
 ## Supply the radiative forcing
 
