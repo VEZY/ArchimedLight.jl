@@ -92,7 +92,11 @@ The calculation uses the configured turtle directions and their raw solid-angle
 weights, without horizontal renormalization or clipping. An unobstructed planar
 leaf approaches 1 at any inclination as quadrature converges. A coarse turtle
 can deviate substantially. For example, a single zenith sector gives 2 for an
-unobstructed horizontal leaf.
+unobstructed horizontal leaf. With the default `area_ratio=false`, the
+number of pixels covering the leaf introduces a second source of error.
+Check convergence with smaller pixels as well as more sky directions.
+[The Area-Ratio Correction](@ref) changes the visible projected area used
+for this output, even when shortwave forcing is zero.
 
 Set `LightOptions(include_sky_fraction=true)` to retain the values. YAML
 `component_variables.sky_fraction: true` and `opf_variables.sky_fraction: true`

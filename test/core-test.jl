@@ -680,3 +680,18 @@ end
         @test_throws ArgumentError ArchimedLight.read_options(config)
     end
 end
+
+@testitem "Projected-area correction is opt-in in Julia and YAML" tags=[:core, :fast, :raster_boundaries] begin
+    @test !ArchimedLight.LightOptions().area_ratio
+    corrected = ArchimedLight.LightOptions(; area_ratio=true)
+    @test ArchimedLight.LightOptions(corrected; pixel_size=0.01).area_ratio
+    mktempdir() do dir
+        path = joinpath(dir, "config.yml")
+        write(path, "pixel_size: 1\n")
+        @test !ArchimedLight.read_options(path).area_ratio
+        for enabled in (true, false)
+            write(path, "area_ratio: $enabled\n")
+            @test ArchimedLight.read_options(path).area_ratio == enabled
+        end
+    end
+end

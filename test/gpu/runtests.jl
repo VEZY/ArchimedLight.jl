@@ -12,6 +12,7 @@ include("light-vector.jl")
 include("opaque.jl")
 include("radiation-cache.jl")
 include("compact-edges.jl")
+include("raster-boundaries.jl")
 
 const METAL_FLAG = lowercase(get(ENV, "ARCHIMEDLIGHT_TEST_METAL", ""))
 const METAL_REQUESTED = METAL_FLAG in ("1", "true", "yes", "on", "required", "force", "error")
@@ -152,6 +153,7 @@ end
                 test_opaque_gpu(backend)
                 test_radiation_cache_gpu(backend)
                 test_compact_edges(backend)
+                test_raster_boundaries(backend)
                 config_path = joinpath(
                     @__DIR__,
                     "..",

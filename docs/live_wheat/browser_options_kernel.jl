@@ -56,17 +56,14 @@ function browser_directional_area_configured(data::BrowserLightData, direction,
     frame = browser_projection(data, direction, toricity, pixel_size)
     box = frame.plotbox
     pixel_hits = ArchimedLight.DenseUpperPixelHits(box.nx * box.ny)
-    _, mesh_area, pixels_area = browser_rasterize!(browser_append_upper!,
-        pixel_hits, data, frame, toricity)
+    browser_rasterize!(browser_append_upper!, pixel_hits, data, frame, toricity)
     # Native non-toric irradiance is expressed per horizontal ground footprint.
     pixel_area = toricity ? box.pixel_area : pixel_size^2
     visible_area = zeros(Float64, length(data.areas))
     @inbounds for i in eachindex(pixel_hits.nodes)
         node = pixel_hits.nodes[i]
         if node != 0
-            raster_area = pixels_area[node]
-            ratio = raster_area > 0.0 ? mesh_area[node] / raster_area : 1.0
-            visible_area[node] += pixel_area * ratio
+            visible_area[node] += pixel_area
         end
     end
     return visible_area

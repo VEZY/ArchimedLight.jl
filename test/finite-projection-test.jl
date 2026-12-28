@@ -100,9 +100,16 @@ end
         # A vertical square has horizontal-equivalent area cot(elevation).
         # This independently checks normal-plane area conversion at low sun.
         tilted = AL.compute_first_order(vertical, models, turtle, fluxes,
-            AL.LightOptions(options; pixel_size=0.04))
+            AL.LightOptions(options; pixel_size=0.04, area_ratio=true))
         @test isapprox(tilted.projected_area_per_node[1], cotd(elevation); rtol=2e-6)
         @test isapprox(tilted.incident_power.par[1], 100 * cotd(elevation); rtol=2e-6)
+
+        # Without weighting the metre-wide plate spans 25 whole columns.
+        # The last row can change its projected area by at most 1 m × 0.04 m.
+        sampled = AL.compute_first_order(vertical, models, turtle, fluxes,
+            AL.LightOptions(options; pixel_size=0.04, area_ratio=false))
+        @test abs(sampled.projected_area_per_node[1] - cotd(elevation)) <= 0.04
+        @test sampled.incident_power.par[1] ≈ 100 * sampled.projected_area_per_node[1]
 
         isolated = HelperModule._synthetic_horizontal_scene([
             (x0=0.0, x1=1.0, y0=0.0, y1=1.0, z=4.0),
@@ -199,7 +206,8 @@ end
     scene.scene_xy_bounds = (0.4, 0.4, 0.6, 0.6)
     sky = AL.SkyState(180.0, 2.0, 0.0, 0.0, 0.0, 0.0)
     for cache_radiation in (false, true)
-        options = AL.LightOptions(toricity=false, pixel_size=0.05, turtle_sectors=6,
+        # Isolate the angular quadrature from pixel discretization at oblique angles.
+        options = AL.LightOptions(toricity=false, pixel_size=0.05, turtle_sectors=6, area_ratio=true,
             all_in_turtle=true, include_sky_fraction=true, cache_radiation=cache_radiation)
         simulation = AL.LightSimulation(scene, HelperModule._default_synthetic_models(); options)
         step = AL.run_light(simulation, sky; step_duration_seconds=1.0)

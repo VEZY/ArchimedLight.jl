@@ -1009,17 +1009,22 @@ end
             )
         end
     end
-    light = LightSimulation(scene, models; options=options)
-    kernel = ArchimedLightModel(
-        light; object_resolver=owner -> owner.source_instance_id == 1 ? :lower : :upper,
-    )
-    runtime = H.object_runtime(kernel, (:lower, :upper); consumer=true)
-    simulation = run!(runtime; outputs=:none)
-    # The one-sector fixture looks straight up: an exposed horizontal leaf
-    # gets raw quadrature weight 2, and the identical leaf below is hidden.
-    @test final_state(simulation, :upper).sky_fraction ≈ 2.0
-    @test final_state(simulation, :lower).sky_fraction ≈ 0.0 atol=1e-12
-    @test final_state(simulation, :lower).seen_sky_fraction ≈ 0.0 atol=1e-12
+    # The zenith sector has raw weight 2. On this grid the right triangle
+    # covers 20 + 19 + … + 1 samples for a true area of 0.5 m².
+    n = round(Int, 1 / options.pixel_size)
+    sampled_area = sum(1:n) * options.pixel_size^2
+    for (opts, expected) in ((options, 2 * sampled_area / 0.5),
+                             (LightOptions(options; area_ratio=true), 2.0))
+        light = LightSimulation(scene, models; options=opts)
+        kernel = ArchimedLightModel(
+            light; object_resolver=owner -> owner.source_instance_id == 1 ? :lower : :upper,
+        )
+        runtime = H.object_runtime(kernel, (:lower, :upper); consumer=true)
+        simulation = run!(runtime; outputs=:none)
+        @test final_state(simulation, :upper).sky_fraction ≈ expected
+        @test final_state(simulation, :lower).sky_fraction ≈ 0.0 atol=1e-12
+        @test final_state(simulation, :lower).seen_sky_fraction ≈ 0.0 atol=1e-12
+    end
 end
 
 @testitem "Invalid sky visibility fails before publishing organ state" tags = [:plantsimengine, :fast] setup = [ArchimedLightPlantSimEngineTestSupport] begin

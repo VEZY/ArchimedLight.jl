@@ -77,7 +77,10 @@ end
 
 @testitem "Finite voxel terrain agrees with mesh interception" setup=[HelperModule] tags=[:voxel, :fast] begin
     AL = ArchimedLight
-    options = HelperModule._synthetic_options(toricity=false, pixel_size=0.01)
+    # Use the geometric projected area of each isolated mesh as the reference
+    # for voxel quadrature, including non-grid-aligned directions.
+    options = AL.LightOptions(HelperModule._synthetic_options(toricity=false, pixel_size=0.01);
+        area_ratio=true)
     models = HelperModule._default_synthetic_models()
     fluxes = AL.DirectionalFluxes([1], [1.0], [1.0])
     soil = opaque(par=0.0, nir=0.0)

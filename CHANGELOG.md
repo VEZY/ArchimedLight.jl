@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Triangle simulations now default to `area_ratio=false` in Julia and YAML.
+  Set `area_ratio=true` in `LightOptions` or `area_ratio: true` in `config.yml`
+  to restore the previous projected-area weighting. The correction can
+  improve individual leaf estimates at the cost of the plot energy balance.
+
+### Fixed
+
+- Apply consistent rounding across periodic boundaries, count shared edges
+  once and evaluate depth at the point used to test triangle coverage.
+  Interception and scattering can change even with an explicit `area_ratio`.
+
 ## v0.4.3
 
 ### Changed

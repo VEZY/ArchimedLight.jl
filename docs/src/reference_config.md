@@ -24,7 +24,7 @@ radiation_input_semantics: interval_mean
 scene_rotation: 0
 scattering: true
 pixel_size: 1
-area_ratio: true
+area_ratio: false
 toricity: true
 cache_pixel_table: false
 pixel_hit_stack_mode: auto
@@ -221,18 +221,36 @@ and raster alignment can make individual errors vary non-monotonically with
 
 ### `area_ratio`
 
-Whether to apply the projected-area correction after rasterization.
-For ARCHIMED-style parity, this normally stays enabled.
+**The default is `false`.** Leave this off when comparing the light intercepted by
+the whole canopy and ground with the light entering the plot. Each sampled
+pixel then keeps its original weight.
 
-See [First-Order Interception](theory_interception.md) for the geometric reason this correction exists.
+Try `area_ratio: true` in `config.yml` if you need the historical ARCHIMED
+area correction or want to estimate how much light individual leaves receive.
+In Julia you can compare the two settings at the same resolution.
 
-The point of `area_ratio` is to acknowledge that the area covered by hit pixels is only an approximation of the true projected mesh area. After rasterization, the solver can compare those two quantities and use their ratio as a correction factor. When `area_ratio` is enabled, this correction is applied node by node; when it is disabled, the raw rasterized area is used as-is.
+```@example area_ratio_options
+using ArchimedLight
 
-In practice, leaving this on usually makes the result less sensitive to pixelization artefacts and more consistent with the underlying geometry, which is why it is the normal setting for ARCHIMED-style parity. Turning it off is mainly useful if you explicitly want to inspect the uncorrected raster behavior or reproduce a simplified approximation.
+options = LightOptions(pixel_size=0.01)
+corrected = LightOptions(options; area_ratio=true)
+(default=options.area_ratio, corrected=corrected.area_ratio)
+```
 
-The correction is evaluated in the projection plane. Finite-scene areas are then
-converted to the horizontal-equivalent convention used with the supplied
-horizontal irradiances; component fluxes still use the original mesh area.
+For an existing simulation, use
+`update_options!(sim, LightOptions(sim.options; area_ratio=true))`.
+The correction can improve first-order interception per organ, but the
+sum over all receivers can exceed or fall short of the incoming energy.
+If small leaves receive no hits, reduce `pixel_size`. The correction cannot
+recover missed leaves. See [The Area-Ratio Correction](@ref) for a worked
+example.
+
+!!! compat "Upgrading from a version that enabled the correction by default"
+    Set `area_ratio` explicitly when comparing simulations across versions.
+    Setting it to `true` restores the previous weighting. Corrections to
+    boundary handling and depth ordering can still change which organ
+    receives the light. To reproduce an earlier result exactly, keep the
+    corresponding package version and configuration.
 
 ### `scattering`
 

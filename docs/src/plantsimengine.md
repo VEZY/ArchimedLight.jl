@@ -179,9 +179,9 @@ The default `:coupling` schema keeps the hot publication path compact:
 
 `area` is the sum of the retained geometric triangle areas mapped to each
 target object. For a leaf represented by a single lamina surface, this is its
-leaf area and the reference surface for its flux densities. The pixel
-projection correction adjusts intercepted power; it does not change `area`
-or its use as the flux denominator.
+leaf area and the reference surface for its flux densities. Enabling
+`area_ratio` adjusts intercepted power and leaves `area` unchanged as the
+flux denominator. See [The Area-Ratio Correction](@ref).
 The [`component_values`](@ref) table continues to expose the same quantity
 under its legacy column name, `radiative_mesh_area`. That spelling does not
 denote a separate area or require a conversion.
@@ -238,6 +238,14 @@ area across sky sectors, divided by its mesh area. The direct-sun sector is
 excluded. When several components map to one organ, the model publishes
 their mesh-area-weighted mean. Monteith uses the published value for longwave
 exchange.
+
+Check both `pixel_size` and the sky grid before coupling small leaves to
+Monteith. The adapter passes the [sky-view factor](outputs.md#longwave-sky-view-factor)
+through without clipping. With only a zenith sector, an exposed horizontal
+triangle of area 0.5 m² sampled by 210 pixels of side 5 cm gives
+`2 × 210 × 0.05² / 0.5 = 2.1`. Setting `area_ratio=true` gives 2 in this
+example. The correction removes the area error here, but one direction
+still gives a poor approximation to the hemisphere.
 
 ## Supply the radiative forcing
 

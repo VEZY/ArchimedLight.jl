@@ -35,6 +35,13 @@ back to horizontal-equivalent areas before multiplication by horizontal
 irradiance. The original component mesh area remains the denominator for output
 fluxes.
 
+The rasterizer tests one point per pixel. A triangle can overlap a pixel and
+miss that point. On a shared edge, only one of the adjacent triangles owns
+the sample. The same rounding rule applies on either side of the plot origin
+so that translating a triangle by a full period preserves its coverage.
+Depth is evaluated at the sampled point to determine which surface is in
+front. This matters when an inclined leaf lies just above another surface.
+
 Each pixel stores:
 
 - the first visible hit
@@ -64,18 +71,60 @@ first-order and diffuse transmission and reflects into its outward hemisphere.
 
 ## The Area-Ratio Correction
 
-Rasterization introduces a known bias: a triangle rarely covers an integer number of pixels exactly.
-ARCHIMED compensates with the area-ratio correction.
+By default, `area_ratio=false` gives every visible hit the area of one pixel.
+Use this setting for a **plot energy budget**. In a periodic scene with a
+continuous ground surface and zero transparency, each incoming ray has one
+first receiver. Summing first-order energy over the physical receivers,
+including the ground, then accounts for the incoming energy. Exclude virtual
+sensors from this sum. In a finite scene, rays can enter or leave through the
+sides.
 
-![Projected area and area-ratio correction](assets/archimed_projection_area_ratio.svg)
+For **interception by individual leaves**, try `area_ratio=true`. A small
+or inclined leaf may project onto only a few pixels. Counting them at full
+weight can overestimate or underestimate its projected area.
 
-The idea is:
+For each direction, the solver computes a factor for each component before
+accounting for shade. One-sided opaque ground uses a separate factor for
+each triangle.
 
 ```text
-area ratio = true projected area / hit-pixel area
+area ratio = projected mesh area / area of all projected hits
+corrected visible area = area of visible hits × area ratio
 ```
 
-Pixel counts are then rescaled by that factor so the interception estimate stays closer to the true projected geometry.
+The ratio is computed in the projection plane. Component flux densities
+still use the original mesh surface area. The correction changes the
+first-order power available for [scattering](theory_scattering.md).
+
+**Example.** A horizontal leaf fits inside one pixel and covers a quarter
+of its area above a flat ground surface. The pixel receives 1 W from directly
+overhead. If the sample hits the leaf, the default assigns it 1 W. With
+the correction, the leaf receives 0.25 W. The ground remains shaded at
+that sample, so the remaining 0.75 W is missing from the first-order budget.
+A ratio greater than one can produce the opposite error. If the sample
+misses the leaf, both settings give the leaf zero.
+
+**How large can the effect be?** The `simpleplant_16_toric` test scene
+has a continuous ground surface and a 0.5 m × 0.5 m plot. During the first
+30 minutes it receives 161.75 kJ of PAR. The table gives the percentage of
+this energy intercepted at first order by the plant and ground together.
+
+| Requested pixel size | `area_ratio=false` | `area_ratio=true` |
+|:---------------------|-------------------:|------------------:|
+| 40 cm (one pixel for the whole plot) | 100.00% | 1.92% |
+| 2 cm | 100.00% | 99.77% |
+| 5 mm | 100.00% | 99.96% |
+| 2.5 mm | 100.00% | 100.01% |
+
+The first row is an extreme sampling case. Even a perfectly closed budget
+can assign energy to the wrong organ. The other rows illustrate why the
+size and sign of the correction depend on the scene and resolution.
+
+To check your choice, run the same scene with half the `pixel_size`. Compare
+individual organs and the sum over the scene separately, using
+`step.budget.incident_energy.initial.par` or
+`step.budget.incident_energy.initial.nir`. The `total` outputs include
+repeated interceptions after scattering.
 
 ## Toricity During Projection
 
@@ -111,6 +160,6 @@ After integration, those become the familiar exported variables:
 ## Practical Consequences
 
 - smaller `pixel_size` improves geometric fidelity but increases runtime
-- `area_ratio=true` is usually the right choice, set it to false only for testing or debugging
+- keep `area_ratio=false` for plot budgets and test `true` against finer resolution for individual organs
 - disabling `scattering` still gives a complete and meaningful first-order light budget, but complex canopies may be significantly affected by scattering, so it is often better to keep it on
 - scenes near plot borders are especially sensitive to `toricity`, make sure you understand the implications of this option before using it
