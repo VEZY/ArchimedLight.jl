@@ -2008,6 +2008,8 @@ end
 
 function _projection_scene_key(vertices, faces, face2node, plotbox, options::LightOptions)
     h = _FNV64_OFFSET_BASIS
+    # Tables serialized before the scanline and depth fixes contain different hits.
+    h = _stable_mix_u64(h, UInt64(0x7261737465727632)) # rasterv2
     h = _stable_mix_i64(h, length(vertices))
     h = _stable_mix_i64(h, length(faces))
     h = _stable_mix_i64(h, length(face2node))
@@ -2316,13 +2318,30 @@ function _compute_normal(points)
     StaticArrays.SVector{3,Float64}(0.0, 0.0, 0.0)
 end
 
-@inline function _project_vertex_to_ground_pixel(v, dirx::Float32, diry::Float32, dirz::Float32, ox::Float32, oy::Float32, pxs::Float32, pys::Float32, u::Float32)
+# The two ends of a periodic tile can round to opposite sides of an integer
+# after the Float32 origin subtraction and pitch division. Use the same
+# tolerance at both ends of each axis, capped at 0.001 pixel.
+@inline function _raster_coord(x, origin, pitch, n)
+    coord = (x - origin) / pitch
+    nearest = round(coord)
+    tol = min(0.001f0, 4f0 * eps(Float32) * max(Float32(n), abs(origin / pitch)))
+    return abs(coord - nearest) <= tol ? nearest : coord
+end
+
+# Scan x in [left, right) so a shared vertex belongs to the outgoing edge.
+# Rows floor(lower):floor(upper)-1 sample lower < j + 1 <= upper, including
+# negative rows before wrapping. Evaluate depth at this same point.
+@inline _raster_last_column(x) = ceil(Int, x) - 1
+@inline _raster_row(y) = floor(Int, y)
+@inline _raster_depth_offset(j, jmin) = Float32(j - jmin + 1)
+
+@inline function _project_vertex_to_ground_pixel(v, dirx::Float32, diry::Float32, dirz::Float32, ox::Float32, oy::Float32, pxs::Float32, pys::Float32, u::Float32, nx, ny)
     pz = Float32(v[3]) * u
     dz = -pz / dirz
     xw = Float32(v[1]) * u + dirx * dz
     yw = Float32(v[2]) * u + diry * dz
     projected = StaticArrays.SVector{3,Float64}(Float64(xw / u), Float64(yw / u), 0.0)
-    pix = StaticArrays.SVector{3,Float64}(Float64((xw - ox) / pxs), Float64((yw - oy) / pys), Float64(pz))
+    pix = StaticArrays.SVector{3,Float64}(_raster_coord(xw, ox, pxs, nx), _raster_coord(yw, oy, pys, ny), Float64(pz))
     return projected, pix
 end
 
@@ -2333,12 +2352,12 @@ function _get_border_pixels(p1, p2, i_origin::Int, minY::Vector{Int}, maxY::Vect
 
     slope = Float32((Float32(p_max[2]) - Float32(p_min[2])) / dx)
     i_min = ceil(Int, Float32(p_min[1]))
-    i_max = floor(Int, Float32(p_max[1]))
+    i_max = _raster_last_column(Float32(p_max[1]))
 
     @inbounds for i in i_min:i_max
         i0 = i - i_origin
         yi = slope * Float32(i - Float32(p_min[1])) + Float32(p_min[2])
-        j = trunc(Int, floor(Float64(yi)) + 0.5)
+        j = _raster_row(yi)
         if 0 <= i0 < length(minY)
             idx = i0 + 1
             minY[idx] = min(minY[idx], j)
@@ -2510,9 +2529,9 @@ function _rasterize_triangle!(
     dirz = Float32(direction[3])
     dirz == 0.0f0 && return
 
-    projected1, pix1 = _project_vertex_to_ground_pixel(p1, dirx, diry, dirz, ox, oy, pxs, pys, u)
-    projected2, pix2 = _project_vertex_to_ground_pixel(p2, dirx, diry, dirz, ox, oy, pxs, pys, u)
-    projected3, pix3 = _project_vertex_to_ground_pixel(p3, dirx, diry, dirz, ox, oy, pxs, pys, u)
+    projected1, pix1 = _project_vertex_to_ground_pixel(p1, dirx, diry, dirz, ox, oy, pxs, pys, u, nx, ny)
+    projected2, pix2 = _project_vertex_to_ground_pixel(p2, dirx, diry, dirz, ox, oy, pxs, pys, u, nx, ny)
+    projected3, pix3 = _project_vertex_to_ground_pixel(p3, dirx, diry, dirz, ox, oy, pxs, pys, u, nx, ny)
 
     iMin = min(floor(Int, pix1[1]), floor(Int, pix2[1]), floor(Int, pix3[1]))
     iMax = max(ceil(Int, pix1[1]), ceil(Int, pix2[1]), ceil(Int, pix3[1]))
@@ -2553,8 +2572,7 @@ function _rasterize_triangle!(
         ymax_i = maxY[ni+1]
 
         for j in ymin_i:(ymax_i-1)
-            nj = j - jMin
-            zpix = zi - slopeY_f32 * Float32(nj)
+            zpix = zi - slopeY_f32 * _raster_depth_offset(j, jMin)
             zpix = clamp(zpix, Float32(kMin), Float32(kMax))
             nb_hits += 1
 
@@ -2591,13 +2609,15 @@ end
     oy::Float32,
     pxs::Float32,
     pys::Float32,
+    nx,
+    ny,
 )
     dz = -z / dirz
     # Round the product before the translation, as in the CPU rasterizer.
     # CUDA can otherwise contract the two operations and shift a pixel boundary.
     xw = x + fma(dirx, dz, 0.0f0)
     yw = y + fma(diry, dz, 0.0f0)
-    return xw, yw, (xw - ox) / pxs, (yw - oy) / pys, z
+    return xw, yw, _raster_coord(xw, ox, pxs, nx), _raster_coord(yw, oy, pys, ny), z
 end
 
 @inline function _rastergpu_triangle_area_xy(
@@ -2672,11 +2692,11 @@ end
     dx = pmaxx - pminx
     dx < 1.0f-6 && return ymin, ymax
     i >= ceil(Int, pminx) || return ymin, ymax
-    i <= floor(Int, pmaxx) || return ymin, ymax
+    i <= _raster_last_column(pmaxx) || return ymin, ymax
     slope = (pmaxy - pminy) / dx
-    # As in projection, round before the addition that precedes floor.
+    # As in projection, round before the addition that precedes rounding.
     yi = fma(slope, Float32(i) - pminx, 0.0f0) + pminy
-    j = trunc(Int, floor(yi) + 0.5f0)
+    j = _raster_row(yi)
     return min(ymin, j), max(ymax, j)
 end
 
@@ -2786,11 +2806,11 @@ KernelAbstractions.@kernel function _rastergpu_bin_faces_to_tiles_kernel!(
             z3 = vertex_z[vk]
 
             px1, py1, pix1x, pix1y, _ =
-                _rastergpu_project_vertex(x1, y1, z1, dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y)
+                _rastergpu_project_vertex(x1, y1, z1, dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y, nx, ny)
             px2, py2, pix2x, pix2y, _ =
-                _rastergpu_project_vertex(x2, y2, z2, dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y)
+                _rastergpu_project_vertex(x2, y2, z2, dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y, nx, ny)
             px3, py3, pix3x, pix3y, _ =
-                _rastergpu_project_vertex(x3, y3, z3, dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y)
+                _rastergpu_project_vertex(x3, y3, z3, dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y, nx, ny)
 
             i_min = min(floor(Int, pix1x), floor(Int, pix2x), floor(Int, pix3x))
             i_max = max(ceil(Int, pix1x), ceil(Int, pix2x), ceil(Int, pix3x))
@@ -2800,17 +2820,12 @@ KernelAbstractions.@kernel function _rastergpu_bin_faces_to_tiles_kernel!(
             if i_max > i_min && j_max > j_min
                 tri_proj_area = _rastergpu_triangle_area_xy(px1, py1, px2, py2, px3, py3)
                 nb_hits = Int32(0)
-                # The CPU raster rounds negative scanlines towards zero after
-                # adding half a pixel. An integral negative upper edge can
-                # therefore cover j_max itself before the periodic wrap.
-                j_stop = j_max
                 for i in i_min:(i_max - 1)
                     ymin_i = j_max
                     ymax_i = j_min
                     ymin_i, ymax_i = _rastergpu_edge_bounds(i, ymin_i, ymax_i, pix1x, pix1y, pix2x, pix2y)
                     ymin_i, ymax_i = _rastergpu_edge_bounds(i, ymin_i, ymax_i, pix2x, pix2y, pix3x, pix3y)
                     ymin_i, ymax_i = _rastergpu_edge_bounds(i, ymin_i, ymax_i, pix3x, pix3y, pix1x, pix1y)
-                    j_stop = max(j_stop, ymax_i)
                     for _ in ymin_i:(ymax_i - 1)
                         nb_hits += Int32(1)
                     end
@@ -2821,7 +2836,7 @@ KernelAbstractions.@kernel function _rastergpu_bin_faces_to_tiles_kernel!(
                 tile_i_min = _rastergpu_tile_coord(i_min, tile_size)
                 tile_i_max = _rastergpu_tile_coord(i_max - 1, tile_size)
                 tile_j_min = _rastergpu_tile_coord(j_min, tile_size)
-                tile_j_max = _rastergpu_tile_coord(j_stop - 1, tile_size)
+                tile_j_max = _rastergpu_tile_coord(j_max - 1, tile_size)
                 if !toricity
                     tile_i_min = max(tile_i_min, 0)
                     tile_j_min = max(tile_j_min, 0)
@@ -2893,11 +2908,11 @@ KernelAbstractions.@kernel function _rastergpu_bin_faces_to_covered_pixel_tiles_
             z3 = vertex_z[vk]
 
             px1, py1, pix1x, pix1y, pix1z =
-                _rastergpu_project_vertex(x1, y1, z1, dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y)
+                _rastergpu_project_vertex(x1, y1, z1, dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y, nx, ny)
             px2, py2, pix2x, pix2y, pix2z =
-                _rastergpu_project_vertex(x2, y2, z2, dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y)
+                _rastergpu_project_vertex(x2, y2, z2, dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y, nx, ny)
             px3, py3, pix3x, pix3y, pix3z =
-                _rastergpu_project_vertex(x3, y3, z3, dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y)
+                _rastergpu_project_vertex(x3, y3, z3, dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y, nx, ny)
 
             i_min = min(floor(Int, pix1x), floor(Int, pix2x), floor(Int, pix3x))
             i_max = max(ceil(Int, pix1x), ceil(Int, pix2x), ceil(Int, pix3x))
@@ -2947,7 +2962,7 @@ KernelAbstractions.@kernel function _rastergpu_bin_faces_to_covered_pixel_tiles_
                                 else
                                     # Adjacent GPU lanes read adjacent pixels at each depth.
                                     pos = tile_idx + (slot - 1) * nx * ny
-                                    z = (z0 - slope_x * Float32(i - i_min)) - slope_y * Float32(j - j_min)
+                                    z = (z0 - slope_x * Float32(i - i_min)) - slope_y * _raster_depth_offset(j, j_min)
                                     tile_faces[pos] = Int32(params.sort_by_face ? fi : node_idx)
                                     tile_unwrapped_i[pos] = reinterpret(Int32, clamp(z, Float32(k_min), Float32(k_max)))
                                     hits_in_canvas += Int32(1)
@@ -3023,11 +3038,11 @@ KernelAbstractions.@kernel function _rastergpu_project_tile_bins_kernel!(
             z3 = vertex_z[vk]
 
             _, _, pix1x, pix1y, pix1z =
-                _rastergpu_project_vertex(x1, y1, z1, dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y)
+                _rastergpu_project_vertex(x1, y1, z1, dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y, nx, ny)
             _, _, pix2x, pix2y, pix2z =
-                _rastergpu_project_vertex(x2, y2, z2, dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y)
+                _rastergpu_project_vertex(x2, y2, z2, dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y, nx, ny)
             _, _, pix3x, pix3y, pix3z =
-                _rastergpu_project_vertex(x3, y3, z3, dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y)
+                _rastergpu_project_vertex(x3, y3, z3, dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y, nx, ny)
 
             i_min = min(floor(Int, pix1x), floor(Int, pix2x), floor(Int, pix3x))
             i_max = max(ceil(Int, pix1x), ceil(Int, pix2x), ceil(Int, pix3x))
@@ -3049,7 +3064,7 @@ KernelAbstractions.@kernel function _rastergpu_project_tile_bins_kernel!(
 
                 i = tile_i * tile_size + local_i
                 j = tile_j * tile_size + local_j
-                if (i_min <= i) && (i <= i_max - 1) && (j_min <= j) && (j <= j_max)
+                if (i_min <= i) && (i <= i_max - 1) && (j_min <= j) && (j < j_max)
                     ymin_i = j_max
                     ymax_i = j_min
                     ymin_i, ymax_i = _rastergpu_edge_bounds(i, ymin_i, ymax_i, pix1x, pix1y, pix2x, pix2y)
@@ -3059,8 +3074,7 @@ KernelAbstractions.@kernel function _rastergpu_project_tile_bins_kernel!(
                     if (ymin_i <= j) && (j <= ymax_i - 1)
                         ni = i - i_min
                         zi = z0 - slope_x * Float32(ni)
-                        nj = j - j_min
-                        zpix = zi - slope_y * Float32(nj)
+                        zpix = zi - slope_y * _raster_depth_offset(j, j_min)
                         zpix = clamp(zpix, Float32(k_min), Float32(k_max))
 
                         ii = i
@@ -3147,11 +3161,11 @@ KernelAbstractions.@kernel function _rastergpu_project_tile_bins_top_hit_kernel!
             z3 = vertex_z[vk]
 
             _, _, pix1x, pix1y, pix1z =
-                _rastergpu_project_vertex(x1, y1, z1, dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y)
+                _rastergpu_project_vertex(x1, y1, z1, dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y, nx, ny)
             _, _, pix2x, pix2y, pix2z =
-                _rastergpu_project_vertex(x2, y2, z2, dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y)
+                _rastergpu_project_vertex(x2, y2, z2, dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y, nx, ny)
             _, _, pix3x, pix3y, pix3z =
-                _rastergpu_project_vertex(x3, y3, z3, dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y)
+                _rastergpu_project_vertex(x3, y3, z3, dirx, diry, dirz, origin_x, origin_y, pix_x, pix_y, nx, ny)
 
             i_min = min(floor(Int, pix1x), floor(Int, pix2x), floor(Int, pix3x))
             i_max = max(ceil(Int, pix1x), ceil(Int, pix2x), ceil(Int, pix3x))
@@ -3173,7 +3187,7 @@ KernelAbstractions.@kernel function _rastergpu_project_tile_bins_top_hit_kernel!
 
                 i = tile_i * tile_size + local_i
                 j = tile_j * tile_size + local_j
-                if (i_min <= i) && (i <= i_max - 1) && (j_min <= j) && (j <= j_max)
+                if (i_min <= i) && (i <= i_max - 1) && (j_min <= j) && (j < j_max)
                     ymin_i = j_max
                     ymax_i = j_min
                     ymin_i, ymax_i = _rastergpu_edge_bounds(i, ymin_i, ymax_i, pix1x, pix1y, pix2x, pix2y)
@@ -3183,8 +3197,7 @@ KernelAbstractions.@kernel function _rastergpu_project_tile_bins_top_hit_kernel!
                     if (ymin_i <= j) && (j <= ymax_i - 1)
                         ni = i - i_min
                         zi = z0 - slope_x * Float32(ni)
-                        nj = j - j_min
-                        zpix = zi - slope_y * Float32(nj)
+                        zpix = zi - slope_y * _raster_depth_offset(j, j_min)
                         zpix = clamp(zpix, Float32(k_min), Float32(k_max))
 
                         ii = i

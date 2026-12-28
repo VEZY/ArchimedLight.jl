@@ -90,7 +90,7 @@
         )
     end
 
-    function light_fixture(component_count::Int=1; ground::Bool=false)
+    function light_fixture(component_count::Int=1; ground::Bool=false, tilt=60.0)
         component_count in (1, 2) || error("The test fixture supports one or two leaf components.")
         mesh = triangle_mesh()
         scene = PlantGeom.make_scene(domain=(-1.0, -1.0, 5.0, 3.0)) do builder
@@ -111,7 +111,7 @@
                     id=12,
                     at=(2.0, 0.0, 1.0),
                     scale=1.5,
-                    rotate=(x=60.0,),
+                    rotate=(x=tilt,),
                     deg=true,
                 )
             end
@@ -947,7 +947,8 @@ end
     using PlantSimEngine
 
     const H = ArchimedLightPlantSimEngineTestSupport
-    scene, models, options = H.light_fixture(2)
+    # Keep one component below the upper bound with a single zenith sector.
+    scene, models, options = H.light_fixture(2; tilt=75.0)
     reference = LightSimulation(
         scene, models;
         options=LightOptions(options; include_sky_fraction=true),
@@ -958,7 +959,8 @@ end
     fractions = [step.sky_fraction[id] for id in metadata.node_id]
     # Different inclinations and areas distinguish area weighting from a sum
     # or an unweighted average of the component values.
-    @test !isapprox(fractions[1], fractions[2])
+    @test maximum(fractions) == 1.0
+    @test 0.0 < minimum(fractions) < 1.0
     @test !isapprox(areas[1], areas[2])
     expected = sum(areas .* fractions) / sum(areas)
 
@@ -1009,17 +1011,19 @@ end
             )
         end
     end
-    light = LightSimulation(scene, models; options=options)
-    kernel = ArchimedLightModel(
-        light; object_resolver=owner -> owner.source_instance_id == 1 ? :lower : :upper,
-    )
-    runtime = H.object_runtime(kernel, (:lower, :upper); consumer=true)
-    simulation = run!(runtime; outputs=:none)
-    # The one-sector fixture looks straight up: an exposed horizontal leaf
-    # gets raw quadrature weight 2, and the identical leaf below is hidden.
-    @test final_state(simulation, :upper).sky_fraction ≈ 2.0
-    @test final_state(simulation, :lower).sky_fraction ≈ 0.0 atol=1e-12
-    @test final_state(simulation, :lower).seen_sky_fraction ≈ 0.0 atol=1e-12
+    # Both raw zenith estimates exceed one, with or without area weighting.
+    for opts in (options, LightOptions(options; area_ratio=true))
+        light = LightSimulation(scene, models; options=opts)
+        kernel = ArchimedLightModel(
+            light; object_resolver=owner -> owner.source_instance_id == 1 ? :lower : :upper,
+        )
+        runtime = H.object_runtime(kernel, (:lower, :upper); consumer=true)
+        simulation = run!(runtime; outputs=:none)
+        @test final_state(simulation, :upper).sky_fraction == 1.0
+        @test final_state(simulation, :upper).seen_sky_fraction == 1.0
+        @test final_state(simulation, :lower).sky_fraction ≈ 0.0 atol=1e-12
+        @test final_state(simulation, :lower).seen_sky_fraction ≈ 0.0 atol=1e-12
+    end
 end
 
 @testitem "Invalid sky visibility fails before publishing organ state" tags = [:plantsimengine, :fast] setup = [ArchimedLightPlantSimEngineTestSupport] begin

@@ -280,7 +280,7 @@ function read_options(path::AbstractString)
         all_in_turtle=_as_bool(get(raw, "all_in_turtle", false), false),
         turtle_sectors=_as_int(get(raw, "sky_sectors", 46), 46),
         pixel_size=_as_float(get(raw, "pixel_size", 0.25), 0.25) / 100.0,
-        area_ratio=_as_bool(get(raw, "area_ratio", true), true),
+        area_ratio=_as_bool(get(raw, "area_ratio", false), false),
         scattering=_as_bool(get(raw, "scattering", true), true),
         scattering_max_iter=_as_int(get(raw, "scattering_max_iter", 20), 20),
         scattering_stop_ratio=_as_float(get(raw, "scattering_stop_ratio", 0.01), 0.01),

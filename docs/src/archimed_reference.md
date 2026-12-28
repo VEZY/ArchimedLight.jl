@@ -18,7 +18,11 @@ The most important hypothesis is that a plant is treated as a set of surfaces ra
 
 The second important hypothesis is that the sky is discretized into a finite number of sectors. In the standard ARCHIMED "turtle" discretization, the hemisphere is split into 1, 6, 16, 46, 136, or 406 sectors. Each sector receives a portion of diffuse radiation, and depending on configuration, the direct beam is either redistributed into nearby sectors or kept as a separate explicit sun direction. This makes the model directional, but still discrete.
 
-The third hypothesis is the use of projected pixels. Rather than computing exact polygon-polygon overlap between every projected triangle and every infinitesimal portion of the plot, ARCHIMED rasterizes projected triangles onto a finite grid. This introduces discretization error. To compensate for the fact that a triangle may only partially cover some pixels, ARCHIMED applies an area-ratio correction: the true projected area of a triangle is divided by the area of the pixels that were marked as hit. This correction is central to the original method.
+The third hypothesis is the use of projected pixels. ARCHIMED rasterizes
+projected triangles onto a finite grid. This introduces discretization error.
+The original Java model compensates with an area-ratio correction for each
+component and direction. In Julia this correction is optional and disabled
+by default.
 
 The fourth hypothesis concerns optical behavior. In first-order interception, the interception model says what fraction of incoming light is intercepted and what fraction passes through. In the standard `Translucent` model, this is controlled by a single transparency parameter. In scattering, a separate optical-properties model gives a scattering coefficient by waveband. This coefficient is not a full bidirectional reflectance model. It is a simpler phenomenological quantity used to decide how much previously intercepted radiation is re-emitted into the iterative scattering process.
 
@@ -40,7 +44,11 @@ One important point is that functional groups are an ARCHIMED convention, not a 
 
 The plot box is more than a spatial bounding rectangle. It is also the support of the rasterized projection. Given a requested pixel size, ARCHIMED computes an integer number of pixels along each horizontal dimension. Because the number of pixels must be an integer, the effective pixel width and height are adjusted so that the pixel table exactly fits the plot dimensions. In other words, the requested pixel size is a target, but the effective pixel dimensions are those that tile the plot exactly.
 
-This detail matters because every projected area is later converted to pixel counts and then corrected by the area-ratio term. If the effective pixel dimensions differ from the nominal value, the projected-pixel area differs as well. The Java `PlotBox` class makes this explicit by storing both the integer table size and the effective pixel dimensions and pixel area. The Julia code follows the same logic when it builds the interception geometry context.
+The effective pixel area determines how much projected area each hit
+represents. The Java `PlotBox` class stores both the integer table size and
+the effective pixel dimensions and area. Julia follows the same rule for
+periodic scenes. See [First-Order Interception](theory_interception.md)
+for the projection used in finite scenes.
 
 ## Meteo forcing, time steps, and solar position
 
@@ -84,7 +92,10 @@ The Julia first-order implementation follows the same structure even though the 
 
 ## Why ARCHIMED uses an area-ratio correction
 
-Rasterization creates a discretization problem. Imagine a projected triangle that grazes several pixels. If the model simply counted every touched pixel as fully covered, it would overestimate projected area. If it used only fully covered pixels, it would underestimate projected area. ARCHIMED resolves this by storing two areas for each component and direction: the exact projected mesh area given by geometric projection, and the area represented by the hit pixels. Their ratio is stored as the component's area ratio for that direction.
+A projected triangle can overlap a pixel without covering its sample point.
+Counting a full pixel for each hit can overestimate or underestimate the
+projected area. ARCHIMED stores both the geometric projected mesh area
+and the area represented by the sampled hits for each component and direction.
 
 That ratio is then used as a correction factor when visible projected area is accumulated from the pixel table. In Java, `MirDirectional.computePixelAreaRatio` sets
 
@@ -92,9 +103,11 @@ That ratio is then used as a correction factor when visible projected area is ac
 
 when at least one projected pixel exists. During the visibility pass, intercepted visible area expressed in pixel units is multiplied by this ratio before being stored as the component's visible area for the direction. This is one of the characteristic features of the original algorithm. It is also one of the reasons why a component's visible area can exceed the naive count of top-hit pixels times pixel area.
 
-The Julia port implements the same correction when `LightOptions(area_ratio=true)` is enabled. This is not a cosmetic option. It has a strong effect on quantitative parity, especially when projected triangles are small or oblique relative to the pixel grid. During recent debugging, one of the clear parity clues was that a Julia area-ratio result was almost exactly half of Java's value for a fixture, which strongly suggested a border or projection-counting discrepancy rather than a completely wrong physical model.
-
-![Projection and area-ratio correction](assets/archimed_projection_area_ratio.svg)
+To compare with Java's weighting, set `LightOptions(area_ratio=true)` or
+`area_ratio: true` in the YAML configuration. The Julia default uses the
+unscaled hit areas so that independent corrections on different organs
+cannot change the plot's first-order energy budget. See
+[The Area-Ratio Correction](@ref) for an example.
 
 ## How visibility is turned into intercepted radiation
 
@@ -161,13 +174,20 @@ Another difference is dependency factoring. In Java, scene reading, plant transf
 
 The Julia port already covers most of the light-only feature set needed for parity work. It can read Java-style configurations, ingest OPS scenes and their referenced geometry, interpret ARCHIMED model files for optics and special interception behaviors, compute sky and solar forcing with substeps, build ARCHIMED-style turtles, run first-order interception with rasterized projections and toricity, run iterative scattering, and export Java-like CSV outputs. Frozen Java outputs remain useful references for unchanged numerical behavior. Deliberate physical corrections, including Lambertian scattering weights, require independent references instead of exact Java parity.
 
-Besides deliberate physical corrections, residual implementation discrepancies include exact border and toric rasterization parity. A few wrapped pixels near scene boundaries can still be assigned differently in Julia and Java, and that is enough to create component-level differences in intercepted radiation for the affected fixtures. These errors are localized rather than systemic, which is why scene totals can already look good while some component rows still differ. In practical terms, this means the Julia implementation is already a faithful reimplementation of the ARCHIMED light pipeline in structure and in most behaviors, but parity work still benefits from targeted regression fixtures.
+Even with the area correction enabled, Julia may assign a pixel to a
+different component than Java. Julia uses consistent rounding on opposite
+sides of a periodic tile, assigns shared edges once and evaluates depth
+where it tests triangle coverage. Check the first-order energy of individual
+organs as well as scene totals when comparing versions.
 
 ## A step-by-step mental model of one simulation step
 
 It is useful to end with a compact narrative of one complete step. First, the model reads the meteo row and determines the actual radiative interval covered by the row. If needed, it subdivides that interval into smaller sun substeps. For each substep, it computes the sun position, extraterrestrial radiation, and the partition between direct and diffuse radiation. It then averages those substep contributions back into directional fluxes defined on the turtle.
 
-Second, for each turtle direction, the scene triangles are projected onto the plot, rasterized into pixels, and ordered by height. This produces a directional visibility representation. Using the projected mesh area and the covered pixel area, the model computes area-ratio corrections. Using the ordered pixel stacks and the interception model of each component, it accumulates the visible projected area and the first-order intercepted power per component.
+Second, for each turtle direction, the model projects the triangles,
+rasterizes them and orders the hits by depth. It accumulates the visible
+projected area for each component, applies the area ratio if enabled and
+computes the first-order intercepted power.
 
 Third, if scattering is enabled, the model uses the same pixel-stack geometry to define which components can exchange scattered energy. It initializes each component's scattering pool from its first-order intercepted power, applies waveband scattering coefficients, and iteratively transfers energy until the remaining scattered fraction becomes small enough.
 

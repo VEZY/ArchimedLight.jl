@@ -98,6 +98,12 @@ end
     series = ArchimedLight.run_light_series(fixture.scene, fixture.models, fixture.meteo, fixture.options)
     step = first(series)
 
+    # The 0.5 m square plot has continuous ground and a single effective pixel.
+    # At zero transparency the first receiver takes all incoming PAR, even
+    # when the grid is too coarse to resolve individual organs.
+    incoming = 0.5^2 * 1800 * step.sky.ri_par_f
+    @test sum(values(step.budget.incident_energy.initial.par)) ≈ incoming
+
     expected_csv = joinpath(case_root, "expected", "component_values.csv")
     expected_rows = collect(Tables.rowtable(CSV.File(expected_csv; delim=';', normalizenames=false)))
     observed_map = _source_topology_area_q(fixture.scene, fixture.models, fixture.options, step)

@@ -100,9 +100,16 @@ end
         # A vertical square has horizontal-equivalent area cot(elevation).
         # This independently checks normal-plane area conversion at low sun.
         tilted = AL.compute_first_order(vertical, models, turtle, fluxes,
-            AL.LightOptions(options; pixel_size=0.04))
+            AL.LightOptions(options; pixel_size=0.04, area_ratio=true))
         @test isapprox(tilted.projected_area_per_node[1], cotd(elevation); rtol=2e-6)
         @test isapprox(tilted.incident_power.par[1], 100 * cotd(elevation); rtol=2e-6)
+
+        # Without weighting the metre-wide plate spans 25 whole columns.
+        # The last row can change its projected area by at most 1 m × 0.04 m.
+        sampled = AL.compute_first_order(vertical, models, turtle, fluxes,
+            AL.LightOptions(options; pixel_size=0.04, area_ratio=false))
+        @test abs(sampled.projected_area_per_node[1] - cotd(elevation)) <= 0.04
+        @test sampled.incident_power.par[1] ≈ 100 * sampled.projected_area_per_node[1]
 
         isolated = HelperModule._synthetic_horizontal_scene([
             (x0=0.0, x1=1.0, y0=0.0, y1=1.0, z=4.0),
@@ -191,6 +198,19 @@ end
     end
 end
 
+@testitem "Sky fractions are bounded after area normalization" tags = [:fast, :sky_fraction] setup = [HelperModule] begin
+    scene = HelperModule._synthetic_horizontal_scene([
+        (x0=0.0, x1=2.0, y0=0.0, y1=1.0, z=0.0),
+        (x0=0.0, x1=0.5, y0=0.0, y1=1.0, z=1.0),
+        (x0=0.0, x1=1.0, y0=0.0, y1=1.0, z=2.0),
+    ])
+    # A visible area above 1 m² can still represent a partial view.
+    visible = [1.5, 0.75, -eps()]
+    fractions = ArchimedLight._sky_fraction_by_node(scene, [1, 2, 3], visible)
+    @test fractions == Dict(1 => 0.75, 2 => 1.0, 3 => 0.0)
+    @test visible == [1.5, 0.75, -eps()]
+end
+
 @testitem "Finite sky visibility remains geometric under zero forcing" tags = [:synthetic, :fast, :finite_projection, :sky_fraction] setup = [HelperModule] begin
     AL = ArchimedLight
     scene = HelperModule._synthetic_horizontal_scene([
@@ -199,14 +219,16 @@ end
     scene.scene_xy_bounds = (0.4, 0.4, 0.6, 0.6)
     sky = AL.SkyState(180.0, 2.0, 0.0, 0.0, 0.0, 0.0)
     for cache_radiation in (false, true)
-        options = AL.LightOptions(toricity=false, pixel_size=0.05, turtle_sectors=6,
+        # Isolate the angular quadrature from pixel discretization at oblique angles.
+        options = AL.LightOptions(toricity=false, pixel_size=0.05, turtle_sectors=6, area_ratio=true,
             all_in_turtle=true, include_sky_fraction=true, cache_radiation=cache_radiation)
         simulation = AL.LightSimulation(scene, HelperModule._default_synthetic_models(); options)
         step = AL.run_light(simulation, sky; step_duration_seconds=1.0)
         @test all(iszero, values(step.first_order.incident_power.par))
         @test all(iszero, values(step.first_order.incident_power.nir))
-        expected = sum(2 * sector.weight * sector.direction[3] for sector in step.turtle.sectors)
-        @test isapprox(step.sky_fraction[1], expected; atol=2e-6)
+        raw = sum(2 * sector.weight * sector.direction[3] for sector in step.turtle.sectors)
+        @test raw > 1.0
+        @test step.sky_fraction[1] == 1.0
     end
 end
 
@@ -233,7 +255,7 @@ end
             step = solve(scene, models, options)
             expected = sum(2 * s.weight * abs(sum(normal .* s.direction))
                 for s in step.turtle.sectors if s.source == :sky)
-            @test step.sky_fraction[1] ≈ expected atol=0.02
+            @test step.sky_fraction[1] ≈ min(expected, 1.0) atol=0.02
             @test step.sky_fraction[1] ≈ 1.0 atol=0.04
         end
         scene = H._synthetic_quad_scene([horizontal, upper])
@@ -243,9 +265,10 @@ end
         disabled_step = solve(scene, translucent, AL.LightOptions(zenith; include_sky_fraction=false))
         @test translucent_step.sky_fraction == opaque_step.sky_fraction
         @test opaque_step.sky_fraction[1] == 0.0
-        @test opaque_step.sky_fraction[2] ≈ 2.0
+        @test opaque_step.sky_fraction[2] == 1.0
         @test disabled_step.sky_fraction === nothing
         @test disabled_step.first_order.incident_power.par == translucent_step.first_order.incident_power.par
+        @test disabled_step.first_order.incident_power.nir == translucent_step.first_order.incident_power.nir
     end
 end
 

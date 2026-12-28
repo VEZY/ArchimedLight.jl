@@ -821,8 +821,11 @@ Fields:
   to squares of this side length on horizontal ground, rotated with light
   azimuth. Smaller values increase sampling density, runtime, and memory use.
   ARCHIMED YAML files express this value in centimetres.
-- `area_ratio`: enable the ARCHIMED projected-area correction used for parity
-  with the historical implementation.
+- `area_ratio`: by default (`false`), count the full area of each intercepted
+  pixel. Set to `true` to scale each organ's visible area by its projected mesh
+  area divided by its sampled area before occlusion, separately for each direction.
+  This can improve individual organ estimates but can change the total energy
+  intercepted by the scene. It cannot recover an organ missed by every sample.
 - `scattering`: enable multiple scattering after first-order interception.
 - `scattering_max_iter`: maximum number of scattering iterations.
 - `scattering_stop_ratio`: stop scattering when the current scattered energy is
@@ -834,7 +837,7 @@ Fields:
 - `cache_radiation`: reuse directional responses across series steps when
   possible.
 - `include_sky_fraction`: store the per-node isotropic upper-hemisphere longwave
-  sky-view factor in the `sky_fraction` map of each
+  sky-view factor, bounded to `[0, 1]`, in the `sky_fraction` map of each
   [`LightStepResult`](@ref). Leave `false` unless downstream code needs it.
   [`ArchimedLightModel`](@ref) enables this automatically for its organ outputs.
   When options are read from a config file, this is enabled by requesting
@@ -893,7 +896,7 @@ Base.@kwdef struct LightOptions
     all_in_turtle::Bool = false
     turtle_sectors::Int = 46
     pixel_size::Float64 = 0.25 / 100.0
-    area_ratio::Bool = true
+    area_ratio::Bool = false
     scattering::Bool = true
     scattering_max_iter::Int = 20
     scattering_stop_ratio::Float64 = 0.01

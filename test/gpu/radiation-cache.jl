@@ -61,6 +61,8 @@ function test_radiation_cache_gpu(device)
             # Zero flux on first use must not leave the visible areas empty.
             dark = solve(sim, nothing; intensity=0.)
             @test all(iszero, values(dark.light_vector))
+            @test all(x -> 0.0 <= x <= 1.0, values(dark.sky_fraction))
+            @test maximum(values(dark.sky_fraction)) == 1.0
             @test sim.cache.rastergpu_data.backend === device
             entry = only(values(sim.cache.entries))
             areas = entry.responses_cache.dense.projected_area_by_sector
