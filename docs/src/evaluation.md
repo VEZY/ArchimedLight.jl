@@ -169,8 +169,8 @@ radiance within an object.
 
 How much of the error comes from interception, and how much from repeated
 scattering? We compared the CPU rasterizer with a continuous-direction ray
-tracer using the same triangles and 16-sector illumination. Both models
-redistribute light uniformly over the receiving object at each bounce.
+tracer written in Julia. Both use the same triangles and 16-sector illumination
+and redistribute light uniformly over the receiving object at each bounce.
 
 - **From the sky**, the tracer starts at uniform positions over the plot. This
   checks interception and all subsequent exchanges together.
@@ -197,13 +197,13 @@ All other columns use 0.1%.
 
 | Scene | Ground | 16 | 46 | 64 rings | 64 Fibonacci | MC 95% half-width |
 |:--|:--|--:|--:|--:|--:|--:|
-| Single plant | Translucent | −0.48% | −0.15% | +0.08% | −0.02% | ±0.019% |
-| Wheat | Translucent | −0.99% | −0.02% | −0.31% | −0.15% | ±0.044% |
-| Coffee | Translucent | −2.48% | +1.34% | −0.49% | −0.24% | ±0.066% |
-| Two palms | Translucent | −2.01% | +1.35% | −0.02% | −0.12% | ±0.055% |
-| Single plant | Opaque | −0.38% | −0.14% | +0.03% | −0.04% | ±0.014% |
-| Wheat | Opaque | −0.97% | −0.18% | −0.41% | −0.21% | ±0.032% |
-| Coffee | Opaque | −2.55% | +1.52% | −0.61% | −0.25% | ±0.061% |
+| Single plant | Translucent | −0.48% | −0.15% | +0.08% | −0.02% | ±0.018% |
+| Wheat | Translucent | −1.04% | −0.08% | −0.37% | −0.21% | ±0.043% |
+| Coffee | Translucent | −2.43% | +1.39% | −0.44% | −0.19% | ±0.065% |
+| Two palms | Translucent | −2.05% | +1.31% | −0.06% | −0.16% | ±0.055% |
+| Single plant | Opaque | −0.38% | −0.14% | +0.04% | −0.04% | ±0.014% |
+| Wheat | Opaque | −0.94% | −0.15% | −0.38% | −0.18% | ±0.031% |
+| Coffee | Opaque | −2.52% | +1.55% | −0.58% | −0.22% | ±0.064% |
 
 The half-widths describe Monte Carlo sampling uncertainty only. Total
 incident NIR counts every visit to vegetation and ground. With the shared
@@ -239,20 +239,20 @@ before assuming that responses can be reused.
 
 The stopping ratio limits the last computed scattering order. It does not
 control the error from pixels or directions. On the palms, tightening it
-from 1% to 0.1% with the 64 rings changes the NIR error from −0.75% to
-−0.02%. At 0.01% the error reaches +0.06%. The three thresholds took 18,
+from 1% to 0.1% with the 64 rings changes the NIR error from −0.79% to
+−0.06%. At 0.01% the error reaches +0.02%. The three thresholds took 18,
 28 and 38 iterations respectively in the slowest sector. The tighter
 thresholds used a cap of 100 to avoid stopping at the default 20.
 
 A small error in the whole scene can conceal sizeable local discrepancies.
 For coffee over opaque ground, with 46 directions and a 0.1% threshold,
-the total NIR error is +0.02% from the sky but +1.52% with a shared first
+the total NIR error is −0.02% from the sky but +1.55% with a shared first
 hit. The initial underestimation offsets a scattering overestimation.
 For the same ground under the single plant, Fibonacci 64 at 0.1% gives
-−0.19% for the whole scene from the sky and −5.81% for vegetation alone.
+−0.19% for the whole scene from the sky and −5.85% for vegetation alone.
 Check the quantity that matters for your model.
 
-On the coffee scene with translucent ground, the tracer intercepts 47.01%
+On the coffee scene with translucent ground, the tracer intercepts 47.05%
 of incoming energy on vegetation at first contact. The rasterizer with
 area correction gives 45.81% at 2 cm and 46.74% at 1 cm. The analytic
 periodic test also exposes a discretization error under oblique light.
@@ -267,8 +267,8 @@ pixel size independently of the scattering threshold.
 For the six smaller cases we also repeated the entire calculation at
 1 cm, keeping the illumination, Fibonacci 64, area correction and the
 0.1% threshold fixed. From the sky, the mean absolute relative error on
-vegetation fell from 3.36% to 0.83% for NIR and from 2.41% to 0.54% for PAR.
-The corresponding NIR error for the whole scene fell from 0.74% to 0.20%.
+vegetation fell from 3.31% to 0.78% for NIR and from 2.41% to 0.53% for PAR.
+The corresponding NIR error for the whole scene fell from 0.75% to 0.20%.
 These are unweighted means across the six cases. The finer runs were
 used only to check accuracy.
 
@@ -279,8 +279,9 @@ include the Monte Carlo tracer and the full experiment. The
 [recorded tables](https://github.com/VEZY/ArchimedLight.jl/tree/main/validation/monte_carlo/results)
 also give PAR, added incidence, vegetation, soil, absorption, first
 interception and Monte Carlo uncertainty. The regular tests check the
-closed-form periodic case. The large runs are optional. These numerical
-tests use prescribed geometry, illumination and material coefficients.
+closed-form periodic case and the tracer on synthetic planes. The large
+runs are optional. These numerical tests use prescribed geometry,
+illumination and material coefficients.
 Field validation requires independent measurements of those quantities.
 
 ## Automated regression tests

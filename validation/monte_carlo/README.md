@@ -2,9 +2,8 @@
 
 Run a small comparison from a Julia session in the instantiated `test`
 environment, at the root of this checkout. Use four Julia threads for
-comparison with the recorded run. The tracer requires a little-endian host,
-a C++17 compiler with threading support and Python 3 (standard library).
-These tools are used only for validation.
+comparison with the recorded solver timings. The tracer, analytical checks
+and report use Julia and the packages already in the test environment.
 
 ```julia
 using ArchimedLight
@@ -20,11 +19,16 @@ memory for the palm mesh, projections and a 4 GiB cache budget.
 out = MonteCarloValidation.evaluate(joinpath(tempdir(), "archimed-full"); full=true)
 ```
 
-The optional keywords `compiler` and `python` select executables (defaults
-`ENV["CXX"]` or `c++`, and `python3`). Large binary meshes and the tracer are
-built in a temporary directory. CSV files and run metadata remain in `out`.
-The regular test suite runs the periodic analytical case. Linux CI also
-checks the tracer on synthetic planes. The large experiment runs on demand.
+The geometry passes directly from the scene to a separate Julia triangle
+hierarchy. CSV files and run metadata remain in `out`. The regular test suite
+checks the tracer on synthetic planes and the solver against a periodic
+analytical case. The large experiment runs on demand.
+
+Each batch has its own seeded Xoshiro streams for the shared first hit, the
+sky and the geometric controls. Results are stored in batch order. Changing
+the number of threads leaves the sampled paths unchanged on the same Julia
+version. To reproduce the recorded random sequence use the Julia version
+listed in [settings.toml](results/settings.toml).
 
 ## What is compared?
 
@@ -44,7 +48,7 @@ the height, tiling and optics together. The coefficients are illustrative.
    energy. Vary pixel size (2 and 1 cm) and the projected area correction.
 2. **Redistribution.** Both solvers start from the same per-object first-hit
    energies computed at 2 cm with area correction. The normalized primary
-   distributions in PAR and NIR are checked for equality. The C++ tracer
+   distributions in PAR and NIR are checked for equality. The Julia tracer
    builds its own triangle hierarchy and follows continuous rays through
    periodic copies. It draws a new point uniformly over the receiving
    object's surface at each bounce, chooses either face with equal
@@ -111,6 +115,12 @@ reference tracing and compilation. `cache_bytes` estimates retained cache
 storage, not peak memory. A smaller cache may evict responses. The timing
 comparison uses the CPU raster backend.
 
+The published tables pair the original four-thread solver runs from
+`1212023d` with new eight-thread reference samples from the Julia tracer.
+The solver source, benchmark settings, scene artifact and illumination were
+unchanged. The small example, analytical checks and 24 pixel-resolution
+checks were repeated. The timing columns exclude ray tracing.
+
 ## Reading the files
 
 - [accuracy.csv](results/accuracy.csv) gives signed relative errors
@@ -142,6 +152,6 @@ comparison uses the CPU raster backend.
   `MonteCarloValidation.refine(out)` on the existing output directory.
 - The output directory also contains `primary.csv`, individual
   `runs-*.csv` timings and `mc-*.csv` batches. Regenerate the summary
-  tables with `python3 validation/monte_carlo/report.py OUTPUT_DIR`.
+  tables with `MonteCarloValidation.report(out)`.
   The summary rejects incomplete or duplicated samples, recorded Julia
   compilation, inconsistent solver results and failed tracer controls.

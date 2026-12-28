@@ -31,12 +31,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
-      - name: Check the Monte Carlo reference on synthetic planes
-        if: runner.os == 'Linux'
-        working-directory: validation/monte_carlo
-        run: |
-          c++ -std=c++17 -O2 -pthread trace.cpp -o "$RUNNER_TEMP/trace"
-          python3 test_trace.py "$RUNNER_TEMP/trace"
       - uses: julia-actions/setup-julia@v3
         with:
           version: ${{ inputs.version }}
