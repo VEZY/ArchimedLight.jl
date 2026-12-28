@@ -298,8 +298,8 @@ function _release_regression_cases()
     fixtures = _release_call(:select_fixtures, _release_call(:julia_fixtures))
     for fx in fixtures
         scenario = RegressionScenario("release_$(fx.id)", :release_fixture, fx.id)
-        opts = _default_case_options()
-        push!(cases, RegressionCase("release_fixture__$(fx.id)", scenario, opts, true, true))
+        # The fixture reads its own YAML. Record the resolved options after running it.
+        push!(cases, RegressionCase("release_fixture__$(fx.id)", scenario, OrderedDict{String,Any}(), true, true))
     end
     return cases
 end
@@ -717,6 +717,17 @@ function _report_row(case::RegressionCase, timing, cmp, strict_detail::String)
     row["strict_detail"] = strict_detail
     for key in _KNOWN_OPTION_COLUMNS
         row[key] = get(case.options, key, missing)
+    end
+    if case.scenario.source_kind == :release_fixture
+        opts = timing.value.data.options
+        row["sky_mode"] = string(opts.turtle_sectors, opts.all_in_turtle ? "_all_in_turtle" : "_direct")
+        row["pixel_size_m"] = opts.pixel_size
+        row["radiation_timestep"] = opts.radiation_timestep_minutes
+        for key in (:toricity, :area_ratio, :scattering, :cache_radiation, :cache_pixel_table,
+                    :nir_interception, :nir_scattering, :java_logged_turtle_dirs)
+            row[String(key)] = getproperty(opts, key)
+        end
+        row["scattering_mode"] = :raycast
     end
     return row
 end

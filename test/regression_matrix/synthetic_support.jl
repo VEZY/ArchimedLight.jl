@@ -212,6 +212,13 @@ function _synthetic_exact_check(source_id::String, result)::NamedTuple
         target_q = 40.0
         ok = isapprox(pa, target_pa; atol=1e-5, rtol=1e-9) &&
             isapprox(q, target_q; atol=1e-5, rtol=1e-9)
+        if toric
+            # The 40 cm shadow wraps around the tile and shades 20 of the
+            # 34 left and 33 right columns. Weight by each paving cell's area.
+            expected = (100 * 14/34, 100.0, 100 * 13/33)
+            flux = step.budget.incident_flux.initial.par
+            ok &= all(i -> isapprox(get(flux, i + 1, 0.0), expected[mod1(i, 3)]; atol=1e-5), 1:9)
+        end
         detail = ok ? "" : "toricity_wraparound toric=$(toric) projected=$(pa) q=$(q)"
         return (ok=ok, detail=detail)
     elseif source_id == "stacked_scattering"
@@ -222,7 +229,16 @@ function _synthetic_exact_check(source_id::String, result)::NamedTuple
         scattering = Bool(get(result.meta, "scattering", false))
         ok =
             if scattering
-                scat_q > 0.0 &&
+                # Two transmissions of 0.15 / 2 illuminate the ground.
+                # A 100 × 100 grid partitions the nine cells unequally.
+                ground = 100 * (0.15 / 2)^2
+                energy = step.budget.incident_energy.total.par
+                widths, heights = (34, 33, 33), (33, 33, 34)
+                matches = all(1:9) do i
+                    count = widths[mod1(i, 3)] * heights[cld(i, 3)]
+                    isapprox(get(energy, i + 2, 0.0), ground * count / 10_000; atol=1e-10)
+                end
+                matches && scat_q > 0.0 &&
                     isapprox(lower_0, 0.0; atol=1e-12, rtol=1e-12) &&
                     lower_q > 0.0
             else
