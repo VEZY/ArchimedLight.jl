@@ -88,11 +88,17 @@ excluded. Scene surfaces are opaque for this calculation and virtual sensors
 retain their non-blocking behavior. Shortwave forcing, scattering, material
 transmission and emitter power do not enter the calculation.
 
-The calculation uses the configured turtle directions and their raw solid-angle
-weights, without horizontal renormalization or clipping. An unobstructed planar
-leaf approaches 1 at any inclination as quadrature converges. A coarse turtle
-can deviate substantially. For example, a single zenith sector gives 2 for an
-unobstructed horizontal leaf.
+ArchimedLight keeps the raw solid-angle weights and bounds the final fraction
+to `[0, 1]` after dividing by the component area. This leaves projected areas
+and shortwave PAR and NIR budgets unchanged. With a single zenith sector, for
+example, the raw estimate for an exposed horizontal leaf is 2 with exact
+projected areas. The reported `sky_fraction` is 1.
+
+A value of 1 can therefore hide a coarse sky grid or a pixel that covers more
+area than the leaf. Check convergence with smaller pixels and more sky
+directions. [The Area-Ratio Correction](@ref) applies to both interception
+and sky view, even when shortwave forcing is zero. It can reduce the weight
+of an oversized pixel, but cannot recover a leaf missed in other directions.
 
 Set `LightOptions(include_sky_fraction=true)` to retain the values. YAML
 `component_variables.sky_fraction: true` and `opf_variables.sky_fraction: true`

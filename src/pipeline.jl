@@ -614,7 +614,9 @@ function _sky_fraction_by_node(scene, node_ids, visible_sum)
     sizehint!(out, length(node_ids))
     @inbounds for (i, nid) in enumerate(node_ids)
         area = _scene_area(scene, nid, 0.0)
-        out[nid] = area > 0.0 ? visible_sum[i] / area : 0.0
+        # Coarse sky grids and pixel coverage can overestimate the visible area.
+        # Bound only the final fraction, leaving the projected areas intact.
+        out[nid] = area > 0.0 ? clamp(visible_sum[i] / area, 0.0, 1.0) : 0.0
     end
     return out
 end

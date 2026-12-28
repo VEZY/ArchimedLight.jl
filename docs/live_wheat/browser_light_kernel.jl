@@ -101,5 +101,7 @@ function browser_rasterize!(write_hit!::F, hits, data::BrowserLightData, frame,
             frame.direction, box.origin_x, box.origin_y, box.pix_x, box.pix_y,
             box.pixel_area, box.nx, box.ny, toricity, 1.0f0, scratch)
     end
-    return node_hits, mesh_area, pixels_area
+    # The demo follows the native area_ratio=false default. Each visible
+    # sample contributes one pixel, including when computing scattering.
+    return node_hits
 end

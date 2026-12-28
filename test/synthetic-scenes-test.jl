@@ -491,7 +491,18 @@ end
     @test isapprox(emitted_nir[1], 5pi; atol=1e-12, rtol=1e-12)
     @test isapprox(received_par + escaped_par, emitted_par[1]; atol=1e-10, rtol=1e-10)
     @test isapprox(received_nir + escaped_nir, emitted_nir[1]; atol=1e-10, rtol=1e-10)
-    @test 0.0 < first.emitter_escaped_power.par[1] < emitted_par[1]
+    # The receiving plate spans the entire periodic tile, including the seam.
+    @test first.emitter_escaped_power.par[1] ≈ 0.0 atol=1e-10
+    @test first.emitter_escaped_power.nir[1] ≈ 0.0 atol=1e-10
+
+    # Leaving half the tile open lets half the emitted power escape.
+    half_scene = HelperModule._synthetic_horizontal_scene([
+        (x0=0.0, x1=1.0, y0=0.0, y1=1.0, z=1.0, group="lamp", type="panel", object_id=1),
+        (x0=0.0, x1=0.5, y0=0.0, y1=1.0, z=0.1, group="receiver", type="plate", object_id=2),
+    ])
+    half = ArchimedLight.compute_first_order(half_scene, models, turtle, zero_fluxes, options)
+    @test half.emitter_escaped_power.par[1] ≈ emitted_par[1] / 2 atol=1e-10
+    @test half.incident_power.par[2] ≈ emitted_par[1] / 2 atol=1e-10
     @test isapprox(first.incident_power.par[2] + first.emitter_escaped_power.par[1], emitted_par[1]; atol=1e-10, rtol=1e-10)
     @test isapprox(first.incident_power.nir[2] + first.emitter_escaped_power.nir[1], emitted_nir[1]; atol=1e-10, rtol=1e-10)
     @test HelperModule._dicts_close(gpu_first.incident_power.par, first.incident_power.par; atol=1e-5, rtol=1e-5)

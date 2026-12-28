@@ -83,6 +83,13 @@ kernel itself. After rebuilding, use `node check_wasm.mjs --current-native` to
 compare the emitted module to the fresh `build/` references. The CI rebuild
 always uses this mode, so old fixtures cannot conceal a native algorithm change.
 
+When an intentional numerical change affects the demo, review the differences
+against the retained references. After the fresh native and Wasm checks pass,
+copy `native_reference.json` and `configuration_reference.json` from `build/`
+to `fixtures/`. Check that the retained directions in `inputs/input_data.json`
+match `build/directions.json`, then rerun `node check_wasm.mjs` without flags.
+Keep the new HTML, Wasm, receipt and matching references together.
+
 For frontend re-export, `include("reexport.jl")` reuses the checked-in
 `../src/assets/live-wheat/light.wasm`; it does not recompile the numerical code.
 Both export routes append the same `shell.css` and `ready_bridge.js` through
@@ -116,7 +123,13 @@ hit stacks and exchange-cache assembly. Both native and browser callers use
 the same triangle rasterizer, diffuse-weight formula and array-based scattering
 propagation in `src/`. Non-toric scenes also use the same perpendicular
 projection frame and horizontal-ground-footprint normalization; toric scenes
-retain ground projection and wrapping. Browser hit buffers grow geometrically
+retain ground projection and wrapping. Both scattering settings use the native
+`area_ratio=false` default. Each pixel contributes its full area to the first
+opaque receiver it hits. At coarse resolutions, a small organ can receive
+the power of an entire pixel or be missed altogether. Compare finer pixel
+sizes before interpreting irradiance on individual organs.
+
+Browser hit buffers grow geometrically
 because WasmTarget 0.5.3's `push!` overlay reallocates and copies a whole vector
 on every insertion. This storage policy does not duplicate the raster equations.
 

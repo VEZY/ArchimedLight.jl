@@ -8,6 +8,7 @@ include("light-vector.jl")
 include("opaque.jl")
 include("radiation-cache.jl")
 include("compact-edges.jl")
+include("raster-boundaries.jl")
 
 CUDA.functional(true) || error("CUDA validation requires a functional NVIDIA GPU.")
 CUDA.allowscalar(false)
@@ -20,6 +21,7 @@ device = KernelAbstractions.get_backend(CUDA.zeros(Float32, 1))
     test_opaque_gpu(device)
     test_radiation_cache_gpu(device)
     test_compact_edges(device)
+    test_raster_boundaries(device)
     for toricity in (false, true)
         @testset "toricity=$toricity" begin
             fixture = toricity ? "simpleplant_16_toric" : "simpleplant_16_notoric"

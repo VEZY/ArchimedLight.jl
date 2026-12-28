@@ -161,17 +161,14 @@ function browser_scattering_direction(data::BrowserLightData, direction,
     frame = browser_projection(data, direction, toricity, pixel_size)
     box = frame.plotbox
     stacks = browser_scattering_stack_buffer(box.nx * box.ny)
-    node_hits, projected_mesh_area, projected_pixels_area =
-        browser_rasterize!(browser_scattering_append_hit!, stacks, data, frame, toricity)
+    node_hits = browser_rasterize!(browser_scattering_append_hit!, stacks, data, frame, toricity)
     pixel_area = toricity ? box.pixel_area : pixel_size^2
     visible_area = zeros(Float64, n)
     edges = browser_scattering_edge_buffer(n)
     @inbounds for head in stacks.heads
         if head != 0
             node = stacks.nodes[head]
-            raster_area = projected_pixels_area[node]
-            ratio = raster_area > 0.0 ? projected_mesh_area[node] / raster_area : 1.0
-            visible_area[node] += pixel_area * ratio
+            visible_area[node] += pixel_area
             current = head
             following = stacks.next[current]
             while following != 0

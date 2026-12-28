@@ -279,7 +279,7 @@ end
             step = ArchimedLight._run_light_prescribed(sim, grid(y), fluxes; step_duration_seconds=600., light_vector_nodes=(:Bud,))
             @test step.light_vector[1] ≈ [0.24, 0.5 * y, 0.78] atol=1e-5
             @test step.directional_par_power[1] ≈ 100.0 rtol=2e-5
-            @test step.sky_fraction[1] ≈ 2 * (0.75 + 0.25 * 0.6) atol=2e-6
+            @test step.sky_fraction[1] == 1.0
             @test step.sky.direct_fraction ≈ 50 / 207
         end
         if backend === gpu
@@ -292,6 +292,14 @@ end
         end
         off = ArchimedLight._run_light_prescribed(sim, grid(-0.6), fluxes; step_duration_seconds=600.)
         @test off.light_vector === off.directional_par_power === nothing
+        # Resolve unequal sector weights below the upper bound as well.
+        low_sky = AL.TurtleGrid([
+            AL.TurtleSector(1, (0., 0., 1.), 0.25, :sky),
+            AL.TurtleSector(2, (sqrt(0.96), 0., 0.2), 0.75, :sky),
+            AL.TurtleSector(3, (0., -0.6, 0.8), 0., :sun),
+        ])
+        low = AL._run_light_prescribed(sim, low_sky, fluxes; step_duration_seconds=600.)
+        @test low.sky_fraction[1] ≈ 2 * (0.25 + 0.75 * 0.2) atol=2e-6
     end
 end
 
