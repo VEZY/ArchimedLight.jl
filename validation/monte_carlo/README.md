@@ -47,7 +47,7 @@ the height, tiling and optics together. The coefficients are illustrative.
    incident plot energy and check that all first hits sum to the incoming
    energy. Vary pixel size (2 and 1 cm) and the projected area correction.
 2. **Redistribution.** Both solvers start from the same per-object first-hit
-   energies computed at 2 cm with area correction. The normalized primary
+   energies computed at 2 cm with `area_ratio=false`. The normalized primary
    distributions in PAR and NIR are checked for equality. The Julia tracer
    builds its own triangle hierarchy and follows continuous rays through
    periodic copies. It draws a new point uniformly over the receiving
@@ -74,9 +74,10 @@ the height, tiling and optics together. The coefficients are illustrative.
    continuous periodic ground object, write `d = leaf_coefficient / 2` and
    `b = c * upward_ground_coefficient`. The exact total incident energies
    are `L = (L0 + b * G0) / (1 - b * d)` and `G = G0 + d * L`. The test
-   checks both bands, both soil types, aligned vertical incidence and
-   refinement under oblique illumination. The oblique tolerance allows one
-   pixel row and also requires improvement with finer pixels.
+   checks both bands and soil types at vertical incidence and under
+   oblique illumination. At both 32 and 128 pixels per metre the strip
+   spans an exact number of pixels. Translating it across the boundary
+   must preserve coverage to numerical precision.
 
 These checks address the numerical treatment of Lambertian objects with
 uniform radiosity per object. They do not assess measured canopy optics,
@@ -115,11 +116,13 @@ reference tracing and compilation. `cache_bytes` estimates retained cache
 storage, not peak memory. A smaller cache may evict responses. The timing
 comparison uses the CPU raster backend.
 
-The published tables pair the original four-thread solver runs from
-`1212023d` with new eight-thread reference samples from the Julia tracer.
-The solver source, benchmark settings, scene artifact and illumination were
-unchanged. The small example, analytical checks and 24 pixel-resolution
-checks were repeated. The timing columns exclude ray tracing.
+The tables use ArchimedLight 0.5.0 with PlantGeom 0.21.4 and four Julia
+threads for the solver and the tracer. All primary energies, independent
+ray samples, solver timings and 24 resolution checks were recomputed
+after the raster changes in
+[#84](https://github.com/VEZY/ArchimedLight.jl/pull/84).
+The software versions, pixel pitch, weighting and source hashes are in
+[settings.toml](results/settings.toml). The timing columns exclude ray tracing.
 
 ## Reading the files
 

@@ -193,24 +193,26 @@ These choices test numerical behaviour under different optical conditions.
 The table reports signed relative errors in **total incident NIR with a shared
 first hit**. Negative values mean ArchimedLight underestimates the reference.
 The 16-direction case uses the historical benchmark's stopping ratio of 1%.
-All other columns use 0.1%.
+All other columns use 0.1%. We used 2 cm pixels and `area_ratio=false`
+for the first hit and the scattering runs. All 84 combinations of scene,
+angular grid and stopping ratio converged within their iteration limits.
 
 | Scene | Ground | 16 | 46 | 64 rings | 64 Fibonacci | MC 95% half-width |
 |:--|:--|--:|--:|--:|--:|--:|
-| Single plant | Translucent | −0.48% | −0.15% | +0.08% | −0.02% | ±0.018% |
-| Wheat | Translucent | −1.04% | −0.08% | −0.37% | −0.21% | ±0.043% |
-| Coffee | Translucent | −2.43% | +1.39% | −0.44% | −0.19% | ±0.065% |
-| Two palms | Translucent | −2.05% | +1.31% | −0.06% | −0.16% | ±0.055% |
-| Single plant | Opaque | −0.38% | −0.14% | +0.04% | −0.04% | ±0.014% |
-| Wheat | Opaque | −0.94% | −0.15% | −0.38% | −0.18% | ±0.031% |
-| Coffee | Opaque | −2.52% | +1.55% | −0.58% | −0.22% | ±0.064% |
+| Single plant | Translucent | −0.41% | −0.12% | +0.09% | +0.004% | ±0.017% |
+| Wheat | Translucent | −1.10% | −0.03% | −0.27% | −0.12% | ±0.040% |
+| Coffee | Translucent | −2.35% | +1.47% | −0.35% | −0.09% | ±0.069% |
+| Two palms | Translucent | −1.98% | +1.38% | +0.01% | −0.09% | ±0.057% |
+| Single plant | Opaque | −0.30% | −0.09% | +0.06% | +0.004% | ±0.013% |
+| Wheat | Opaque | −0.94% | −0.09% | −0.34% | −0.15% | ±0.031% |
+| Coffee | Opaque | −2.52% | +1.62% | −0.49% | −0.10% | ±0.059% |
 
 The half-widths describe Monte Carlo sampling uncertainty only. Total
 incident NIR counts every visit to vegetation and ground. With the shared
-first hit, the reference gives 6.68 GJ for the palm scene, compared with
-6.55 GJ using 16 directions. The historical difference of 13.6% between
-Java and Julia therefore overstates Julia's discrepancy from this
-Lambertian reference.
+first hit, the reference gives 6.67 GJ for the palm scene, compared with
+6.54 GJ using 16 directions. The historical difference of 13.6% concerns
+Java and Julia 0.4.3. Here the comparison uses the 0.5 rasterizer and
+an independent Lambertian reference.
 
 The 64-direction grids have different geometries. The experimental rings
 sample four midpoints in the cosine of zenith and 16 azimuth midpoints per
@@ -226,12 +228,12 @@ but includes the extra projections needed to keep illumination fixed.
 
 | Scene | 16 at 1% | 46 at 0.1% | 64 rings at 0.1% | 64 Fibonacci at 0.1% |
 |:--|--:|--:|--:|--:|
-| Coffee | 0.30 / 0.028 | 0.97 / 0.028 | 1.15 / 0.025 | 1.31 / 0.032 |
-| Coffee, opaque ground | 0.89 / 0.031 | 3.28 / 0.025 | 3.98 / 0.068 | 4.64 / 0.028 |
-| Two palms | 7.50 / 0.200 | 29.69 / 0.234 | 33.41 / 0.232 | 52.80 / 0.215 |
+| Coffee | 0.29 / 0.023 | 0.97 / 0.025 | 1.16 / 0.028 | 1.33 / 0.033 |
+| Coffee, opaque ground | 0.89 / 0.025 | 3.16 / 0.024 | 3.95 / 0.032 | 4.50 / 0.026 |
+| Two palms | 7.32 / 0.241 | 29.43 / 0.243 | 33.58 / 0.239 | 53.11 / 0.200 |
 
-These runs allow 4 GiB of cache. The palm case retains about 470 MiB
-with 16 directions, 1.56 GiB with the rings and 1.65 GiB with Fibonacci.
+These runs allow 4 GiB of cache. The palm case retains about 467 MiB
+with 16 directions, 1.56 GiB with the rings and 1.64 GiB with Fibonacci.
 The default cache limit is at most 512 MiB. Check the memory budget
 before assuming that responses can be reused.
 
@@ -239,36 +241,39 @@ before assuming that responses can be reused.
 
 The stopping ratio limits the last computed scattering order. It does not
 control the error from pixels or directions. On the palms, tightening it
-from 1% to 0.1% with the 64 rings changes the NIR error from −0.79% to
-−0.06%. At 0.01% the error reaches +0.02%. The three thresholds took 18,
+from 1% to 0.1% with the 64 rings changes the NIR error from −0.72% to
++0.01%. At 0.01% the error reaches +0.09%. The three thresholds took 18,
 28 and 38 iterations respectively in the slowest sector. The tighter
 thresholds used a cap of 100 to avoid stopping at the default 20.
 
 A small error in the whole scene can conceal sizeable local discrepancies.
-For coffee over opaque ground, with 46 directions and a 0.1% threshold,
-the total NIR error is −0.02% from the sky but +1.55% with a shared first
-hit. The initial underestimation offsets a scattering overestimation.
-For the same ground under the single plant, Fibonacci 64 at 0.1% gives
-−0.19% for the whole scene from the sky and −5.85% for vegetation alone.
-Check the quantity that matters for your model.
+For the single plant over opaque ground, Fibonacci 64 at 0.1% gives a
+total NIR error of −0.21% from the sky and −8.28% for vegetation alone.
+With the same first hit, the vegetation error falls to +0.21%. This
+points to a need for finer spatial sampling of the sparse canopy.
 
-On the coffee scene with translucent ground, the tracer intercepts 47.05%
-of incoming energy on vegetation at first contact. The rasterizer with
-area correction gives 45.81% at 2 cm and 46.74% at 1 cm. The analytic
-periodic test also exposes a discretization error under oblique light.
-With 75% cover, the first-hit error falls from −0.200 to −0.050 percentage
-points as resolution increases from 32 to 128 pixels per metre. A strip
-crossing the periodic boundary can lose one pixel row when negative
-scanline coordinates are rounded before wrapping. Check convergence with
-pixel size independently of the scattering threshold.
+On coffee with translucent ground, the tracer intercepts 47.05% of the
+incoming energy on vegetation at first contact. The rasterizer gives
+46.86% at 2 cm and 47.02% at 1 cm. With projected-area weighting these
+values are 45.85% and 46.74%. On the two palms at 2 cm, weighting brings
+the first-hit share closer to the tracer but increases the discrepancy
+between total intercepted and incoming energy from less than 0.000004%
+to 0.025%. Choose the resolution and weighting based on the output of interest.
+
+The periodic test with a horizontal leaf covering 75% of the ground
+checks the boundary calculation independently. At both 32 and 128 pixels
+per metre, the leaf spans an integer number of pixels. Translating its
+shadow across the tile boundary preserves its coverage under oblique
+light. In all twelve analytic cases, the largest error in total incident
+energy per object is below 6 × 10⁻¹¹ J.
 
 ### Does pixel size matter for vegetation?
 
-For the six smaller cases we also repeated the entire calculation at
-1 cm, keeping the illumination, Fibonacci 64, area correction and the
+For the six smaller cases we repeated the entire calculation at 1 cm,
+keeping the illumination, Fibonacci 64, `area_ratio=false` and the
 0.1% threshold fixed. From the sky, the mean absolute relative error on
-vegetation fell from 3.31% to 0.78% for NIR and from 2.41% to 0.53% for PAR.
-The corresponding NIR error for the whole scene fell from 0.75% to 0.20%.
+vegetation fell from 2.95% to 0.47% for NIR and from 1.78% to 0.55% for PAR.
+The corresponding NIR error for the whole scene fell from 0.18% to 0.09%.
 These are unweighted means across the six cases. The finer runs were
 used only to check accuracy.
 
