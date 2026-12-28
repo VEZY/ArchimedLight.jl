@@ -3,6 +3,7 @@ module MonteCarloValidation
 using CSV
 using SHA
 using TOML
+import PlantGeom
 include("analytic.jl")
 include("experiment.jl")
 include("trace.jl")
@@ -17,12 +18,15 @@ function metadata(out, scenes, repeats)
     repo = realpath(pkgdir(E.AL))
     files = [joinpath(@__DIR__, name) for name in readdir(@__DIR__) if
         endswith(name, ".jl") || name == "meteo.csv"]
+    push!(files, joinpath(repo, "Project.toml"), joinpath(repo, "test", "synthetic_scene_support.jl"))
     append!(files, [joinpath(path, name) for (path, _, names) in walkdir(joinpath(repo, "src"))
         for name in names if endswith(name, ".jl")])
     hashes = Dict(relpath(realpath(f), repo) => bytes2hex(sha256(read(f))) for f in files)
     open(joinpath(out, "settings.toml"), "w") do io
         TOML.print(io, Dict(
             "archimedlight" => string(pkgversion(E.AL)), "julia" => string(VERSION),
+            "plantgeom" => string(pkgversion(PlantGeom)),
+            "area_ratio" => E.AL.LightOptions().area_ratio, "pixel_m" => E.PIXEL,
             "julia_threads" => Threads.nthreads(), "tracer_threads" => Threads.nthreads(),
             "cpu" => Sys.CPU_NAME,
             "cache_bytes" => E.CACHE_BYTES, "repeats" => repeats,
@@ -55,7 +59,7 @@ function reference(out, scenes)
         batches = T.trace(tracer_scene(case, source); seed)
         CSV.write(joinpath(out, "mc-$name.csv"), batches)
         for pixel in (0.02, 0.01), area_ratio in (false, true)
-            pixel == 0.02 && area_ratio && continue
+            pixel == source.stats.pixel && area_ratio == source.stats.area_ratio && continue
             push!(rows, E.primary(case; area_ratio, pixel).stats)
         end
         CSV.write(joinpath(out, "primary.csv"), rows)

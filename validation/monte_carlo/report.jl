@@ -113,6 +113,7 @@ to check that the primary table covers exactly the expected set of scenes.
 """
 function report(folder, repeats=3, scenes=nothing)
     repeats > 0 || throw(ArgumentError("repeats must be positive"))
+    settings = TOML.parsefile(joinpath(folder, "settings.toml"))
     primary = _report_table(joinpath(folder, "primary.csv"))
     tags = unique(primary.scene)
     isnothing(scenes) || Set(tags) == Set(scenes) || throw(ArgumentError("missing or unexpected scene"))
@@ -129,7 +130,8 @@ function report(folder, repeats=3, scenes=nothing)
                 mc_first_veg=ref.first_veg, first_veg_delta_pp=100 * (row.first_veg - ref.first_veg),
                 closure_pct=100 * row.closure))
         end
-        base = only(r for r in inputs if r.area_ratio && r.pixel == 0.02)
+        base = only(r for r in inputs if
+            r.area_ratio == settings["area_ratio"] && r.pixel == settings["pixel_m"])
         base.input_J > 0 || throw(ArgumentError("invalid incident energy in $tag"))
         append!(comparison, _report_comparison(folder, tag, ref, repeats, base.first_J / base.input_J))
     end

@@ -7,7 +7,7 @@ using Test
 const AL = ArchimedLight
 include(joinpath(@__DIR__, "..", "..", "test", "synthetic_scene_support.jl"))
 
-function check_band(budget, band, input, leaf, soil, opaque, cover, strip)
+function check_band(budget, band, input, leaf, soil, opaque, cover)
     # Every downward leaf ray hits the ground. Uniform emission by the ground
     # sends the covered fraction of its upward rays to the leaf at any angle.
     down = leaf / 2
@@ -21,9 +21,9 @@ function check_band(budget, band, input, leaf, soil, opaque, cover, strip)
     absorbed = getproperty(budget.absorbed_energy.total, band)
     tol = 1e-10 * input # solver threshold 1e-12, maximum round-trip gain 0.27
     @test abs(sum(values(initial)) - input) <= tol
-    @test abs(initial[1] - L0) <= strip * input + tol
+    @test abs(initial[1] - L0) <= tol
     @test abs(total[2] - initial[2] - down * total[1]) <= tol
-    @test abs(total[1] - initial[1] - back * total[2]) <= strip * up * total[2] + tol
+    @test abs(total[1] - initial[1] - back * total[2]) <= tol
     @test abs(absorbed[1] - (1 - leaf) * total[1]) <= tol
     @test abs(absorbed[2] - (1 - soil) * total[2]) <= tol
     @test 0 <= sum(values(absorbed)) <= input
@@ -31,7 +31,7 @@ function check_band(budget, band, input, leaf, soil, opaque, cover, strip)
     # This residual measures a view-factor error, not a loss of primary energy.
     escaped = down * total[1] + (soil - back) * total[2]
     balance = sum(values(absorbed)) + escaped - input
-    @test abs(balance) <= strip * up * total[2] + tol
+    @test abs(balance) <= tol
     return (; band, max_error_J=max(abs(total[1] - L), abs(total[2] - G)), balance_J=balance,
         primary_cover_error=initial[1] / input - cover,
         return_cover_error=(total[1] - initial[1]) / (up * total[2]) - cover)
@@ -42,7 +42,7 @@ end
 
 Check first contact, repeated exchanges, absorption and escape on a periodic
 1 m² tile with one leaf covering 3/4 of a continuous ground component.
-Check an aligned vertical beam and spatial convergence under an oblique sky.
+Check a vertical beam and an oblique sky at two spatial resolutions.
 """
 function run()
     cover = 0.75
@@ -60,7 +60,6 @@ function run()
                 "plant" => ("plate" => AL.translucent(par=0.15, nir=0.9),),
                 "soil" => ("plate" => ground,),
             )
-            coarse = Dict{Symbol,Float64}()
             for (sky, sectors, n) in ((zenith, 1, 32), (oblique, 16, 32), (oblique, 16, 128))
                 options = AL.LightOptions(; toricity=true, pixel_size=1/n, area_ratio=false,
                     turtle_sectors=sectors, all_in_turtle=true, scattering=true,
@@ -68,21 +67,12 @@ function run()
                 sim = AL.LightSimulation(scene, models; options, interception_backend=:raster_cpu)
                 step = AL.run_light(sim, sky; step_duration_seconds=1.0)
                 @test step.scattering.converged
-                # A translated strip spans an integer number of columns. When
-                # it crosses y=0, signed scanline rounding can lose one row
-                # before periodic wrapping. At zenith all edges are aligned.
-                strip = sectors == 1 ? 0.0 : cover / n
+                # Both pitches divide the strip width and tile size exactly.
+                # Periodic translation must preserve coverage even across y = 0.
                 for args in ((:par, 100., 0.15, 0.2), (:nir, 150., 0.9, 0.8))
-                    row = check_band(step.budget, args..., opaque, cover, strip)
+                    row = check_band(step.budget, args..., opaque, cover)
                     push!(rows, (; opaque, sectors, pixels_per_m=n, row...))
-                    if sectors == 1
-                        @test row.max_error_J <= 1e-10 * args[2]
-                    elseif n == 32
-                        coarse[row.band] = row.max_error_J
-                    else
-                        # Require at least a factor two improvement for 4× finer pixels.
-                        @test row.max_error_J <= coarse[row.band] / 2 + 1e-10 * args[2]
-                    end
+                    @test row.max_error_J <= 1e-10 * args[2]
                 end
             end
         end

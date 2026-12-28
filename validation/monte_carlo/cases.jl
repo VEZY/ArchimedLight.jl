@@ -6,6 +6,7 @@ using GeometryBasics: decompose, Point3
 using CSV
 const AL = ArchimedLight
 const SCENES = ("simple_plant", "wheat", "coffee", "elaeis_two_plants")
+const PIXEL = 0.02
 const DT = 1800.0
 const CACHE_BYTES = 4 * 1024^3
 
@@ -31,7 +32,7 @@ function load_case(name)
         AL._materialize_paving!(scene, 80)
         models = AL.models_for("*" => ("*" => plant,))
     end
-    options = AL.LightOptions(; all_in_turtle=true, turtle_sectors=16, pixel_size=0.02,
+    options = AL.LightOptions(; all_in_turtle=true, turtle_sectors=16, pixel_size=PIXEL,
         cache_radiation=true, toricity=true, scattering=true)
     return (; name, scene, models, options, opaque)
 end
@@ -41,7 +42,7 @@ function simulation(case, options)
         memory_limit_bytes=CACHE_BYTES)
 end
 
-function primary(case; area_ratio=true, pixel=0.02)
+function primary(case; area_ratio=case.options.area_ratio, pixel=case.options.pixel_size)
     options = AL.LightOptions(case.options; scattering=false, area_ratio, pixel_size=pixel)
     sim = simulation(case, options)
     results = AL.run_light(sim, AL.read_meteo(joinpath(@__DIR__, "meteo.csv")))
