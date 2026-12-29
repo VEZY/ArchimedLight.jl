@@ -245,6 +245,14 @@ If small leaves receive no hits, reduce `pixel_size`. The correction cannot
 recover missed leaves. See [The Area-Ratio Correction](@ref) for a worked
 example.
 
+!!! warning "Small organs at coarse resolution"
+    In the periodic `test-absorb` scene, a 2.7656 cm pixel covers about
+    31 times the surface area of coffee metamer 2508 (0.243 cm²). Assigning
+    whole pixel hits to this organ gives an initial PAR flux density of
+    11,142 W/m². With the projected-area correction it receives 84.5 W/m².
+    These are estimates at one resolution. For per-organ fluxes, check
+    convergence with finer pixels before interpreting local maxima.
+
 !!! compat "Upgrading from a version that enabled the correction by default"
     Set `area_ratio` explicitly when comparing simulations across versions.
     Setting it to `true` restores the previous weighting. Corrections to

@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## v0.5.0
+
+### Added
+
+- Compare first interception and repeated scattering with an independent
+  Julia Monte Carlo tracer on seven periodic scenes. The validation scripts
+  run in the test environment. They add no runtime dependency.
 
 ### Changed
 
@@ -14,6 +20,9 @@
 - Apply consistent rounding across periodic boundaries, count shared edges
   once and evaluate depth at the point used to test triangle coverage.
   Interception and scattering can change even with an explicit `area_ratio`.
+- Bound the final `sky_fraction` to [0, 1]. The `area_ratio` setting affects
+  both interception and sky view. Clamping the fraction leaves shortwave
+  energy budgets unchanged.
 
 ## v0.4.3
 

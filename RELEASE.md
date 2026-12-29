@@ -13,6 +13,119 @@ branch with `release_validation=true`. A separate `media_validation=true`
 dispatch generates documentation media for visual review. Neither dispatch
 replaces that review or the comparison benchmark against the previous revision.
 
+## Raster checks for the 0.5 candidate
+
+The 0.4.3 tree and the candidate both used Julia 1.13.3 and registered
+PlantGeom 0.21.4. Compare three runs of the 66 release scenes in the
+[zenith archive](https://github.com/VEZY/ArchimedLight.jl/releases/tag/fixtures-zenith-5e990fb7).
+The old version used projected-area weighting by default. The candidate ran
+once with `area_ratio: true` explicitly set in each configuration and once
+with the new default. The two cache pairs each use two configurations.
+
+| Run | Strict scenes matching the old archive | Images below 35 dB |
+|:--|--:|--:|
+| 0.4.3 | 66 | 0 |
+| Candidate, same weighting | 12 | 5 |
+| Candidate, new default | 7 | 51 |
+
+The three runs had identical scene and weather tables. Component identifiers,
+areas and heights agreed across 930,094 rows. In the stacked plate case, rounding the lower boundary down at a grid
+line gave 101 rows for two 1 m plates sampled at 1 cm. The corrected
+grid has exactly 100. In the strict periodic test a 40 cm shadow spans 20
+columns at each end of the plot. The three columns of ground cells therefore receive
+14/34, 33/33 and 13/33 of the direct beam with projected-area weighting.
+The matrix checks these fractions and the distribution after two transmissions
+through the plates independently of the CSV references.
+
+### Check the energy entering the plot
+
+For the periodic `test-links-stats` scene, incoming PAR is
+`528.16934242 W/m² × 0.48 × 0.022 m² × 1800 s = 10,039.44 J`.
+There is continuous ground under the plant. With no scattering, first hits
+should account for this energy. The 1 cm grid shows the largest change in
+summed first-hit PAR among the 66 scenes at fixed weighting.
+
+| Pixel pitch | 0.4.3, weighted | Candidate, weighted | Candidate, unweighted |
+|:--|--:|--:|--:|
+| 10 mm | 10,588.73 J | 10,040.55 J | 10,039.44 J |
+| 2.5 mm | 10,071.31 J | 10,031.42 J | 10,039.44 J |
+| 0.3125 mm | 10,043.50 J | 10,039.26 J | 10,039.44 J |
+
+On the 4 m² coffee plot in `test-parallel`, the unweighted first hits sum to
+1,825,353 J of PAR at all three pixel sizes. With projected-area weighting,
+the candidate gives 1,786,905, 1,818,431 and 1,824,411 J at the original,
+half and quarter pitches. The release tests check both PAR and NIR against
+the incoming energy for these two scenes at two spatial resolutions.
+
+### Inspect local changes
+
+In `test-compare-cafeier1-lowsun`, the summed PAR for the first time step
+changes by less than 0.03% at the same weighting, yet two small organs change
+substantially. The values below are total incident PAR in W/m² at that step
+with `area_ratio=true` throughout.
+
+| Pixel pitch | Metamer 71, 0.4.3 | Metamer 71, candidate | Leaf 143, 0.4.3 | Leaf 143, candidate |
+|:--|--:|--:|--:|--:|
+| 27.66 mm | 6.29 | 118.54 | 132.61 | 43.12 |
+| 13.83 mm | 17.66 | 104.25 | 95.63 | 89.95 |
+| 6.91 mm | 90.88 | 95.49 | 91.58 | 86.38 |
+
+Local differences shrink with finer sampling in this example. Check
+convergence for the organs used in a coupled model. Matching the plot total
+alone cannot establish local accuracy.
+
+The five full-image comparisons below threshold at fixed weighting were
+`test-cached-radiation`, `test-compare-cafeier1-lowsun`,
+`test-compare-cafeier1-lowsun1800`, `test-customband` and
+`test-links-pixeltable`. Changes to the automatic colour scale account
+for most of the image differences. The full image, including the scale,
+remains subject to the 35 dB threshold.
+
+### Raster references for 0.5
+
+The [raster dataset](https://github.com/VEZY/ArchimedLight.jl/releases/tag/fixtures-raster-5e8971ef)
+preserves the historical weighting in all 66 scenes. All 68 configurations,
+including two cache pairs, explicitly set `area_ratio: true`. The new archive
+updates 122 numerical tables and the five images above. The original zenith
+archive and all comparison thresholds remain unchanged. The independent
+energy checks above cover the new unweighted default.
+
+- Artifact tree `5e8971ef03bac44149c81037519432828f9ebd29`
+- Archive SHA-256 `be44d44298e8e74f219f9d81a17a6536d4c8d3a34a2a2be083040c1c53dcae14`
+
+[Documentation media](https://github.com/VEZY/ArchimedLight.jl/actions/runs/52412812150)
+from `1da0161c` use the new default. The two posters and all 46 video frames
+were reviewed at 900 × 700 pixels for camera placement, shadow movement,
+time labels and incident PAR in W/m². The first scene has a wider colour
+scale for small organs. SHA-256 checksums for the reviewed files follow.
+
+```text
+a98dbf6936f9dc2d3cdab08bf85652f47e65477dba2028eda3c1905c30b4dedf  docs/src/assets/archimedlight_day_cycle_1.mp4
+318401be9348076d8decf0ed17ee94db78d7efcc3380ebb8c74aca08e9c28e2f  docs/src/assets/archimedlight_day_cycle_1.png
+b4b5233b8fccb9bca4bb0c0cc73c63281fcd28d53814b65054b79353ef8c498c  docs/src/assets/archimedlight_day_cycle_2.mp4
+ff95c3f4b7561cf4ebb2b2faae5e902934d28d6034e0fa8726503fe0449d6e4b  docs/src/assets/archimedlight_day_cycle_2.png
+```
+
+### Warm CPU and Metal steps
+
+[Light vector benchmarks](benchmark/light_vector.jl) on an Apple M3 Max
+with two Julia threads and Metal 1.13.0. Both caches were disabled and each
+version used its default area weighting. These are medians in milliseconds
+for a step without directional output, with 31 repetitions on the plates
+and 11 on the coffee scene. GPU times include synchronization.
+
+| Scene | CPU 0.4.3 | CPU candidate | Metal 0.4.3 | Metal candidate |
+|:--|--:|--:|--:|--:|
+| Finite plates | 2.24 | 2.21 | 5.51 | 5.26 |
+| Periodic plates | 5.52 | 5.27 | 6.08 | 5.12 |
+| Finite plates with scattering | 6.15 | 6.03 | 11.26 | 9.52 |
+| Coffee, 118,848 faces | 223.39 | 226.21 | 50.23 | 50.26 |
+
+Host allocation counts on coffee were 71,404,672 bytes on CPU and
+3,187,744 bytes on Metal for each version. The CPU and GPU agreed on
+the hit counts of all 4,057 coffee scene objects. Repeat on the target
+device before drawing conclusions about small timing differences.
+
 ## Preparing the 0.4 candidate
 
 Qualify the changes together. Geometry invalidation affects

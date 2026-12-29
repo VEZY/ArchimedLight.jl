@@ -295,3 +295,5 @@ loading and file export are excluded.
     the Julia CPU total was 13.6% lower than Java's. Across all six cases,
     the largest relative difference between cumulative Julia CPU and Metal
     energy totals was 0.00002%. Use the Java column for historical timing context.
+    See [Monte Carlo validation on periodic scenes](@ref) for an independent
+    check of the scattering calculation and its sensitivity to angular resolution.

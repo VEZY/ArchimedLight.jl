@@ -300,3 +300,22 @@ end
 @testitem "Release fixture test-weighted-sun" tags=[:release, :slow, :test_weighted_sun] setup=[ReleaseHarness] begin
     ReleaseHarness.run_release_fixture!("test-weighted-sun")
 end
+
+@testitem "First hits close the periodic energy budget without area weighting" tags=[:release, :raster_budget] setup=[ReleaseHarness] begin
+    using ArchimedLight
+
+    # These half-hour scenes have a complete ground layer. Each incoming
+    # pixel hits exactly one receiver, including rays that cross a tile edge.
+    for (name, area) in (("test-links-stats", 0.22 * 0.10), ("test-parallel", 2.0 * 2.0))
+        data = ReleaseHarness.fixture_runtime_data(ReleaseHarness.fixture_by_id(name))
+        @test data.options.toricity
+        @test length(data.series) == 1
+        for scale in (1, 2)
+            options = LightOptions(data.options; area_ratio=false, pixel_size=data.options.pixel_size / scale)
+            step = ArchimedLight.run_light_step(data.scene, data.models, only(data.meteo), options)
+            first_hit = step.budget.incident_energy.initial
+            @test sum(values(first_hit.par)) ≈ step.sky.ri_par_f * area * 1800 rtol=1e-6
+            @test sum(values(first_hit.nir)) ≈ step.sky.ri_nir_f * area * 1800 rtol=1e-6
+        end
+    end
+end

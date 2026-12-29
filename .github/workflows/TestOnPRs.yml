@@ -8,6 +8,7 @@ on:
       - "test/**"
       - "scripts/build_evaluation_asset.jl"
       - "validation/scattering_comparison/*.jl"
+      - "validation/monte_carlo/**"
       - "*.toml"
       - ".github/workflows/TestOnPRs.yml"
       - ".github/workflows/ReusableTest.yml"
