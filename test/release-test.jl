@@ -302,6 +302,8 @@ end
 end
 
 @testitem "First hits close the periodic energy budget without area weighting" tags=[:release, :raster_budget] setup=[ReleaseHarness] begin
+    using ArchimedLight
+
     # These half-hour scenes have a complete ground layer. Each incoming
     # pixel hits exactly one receiver, including rays that cross a tile edge.
     for (name, area) in (("test-links-stats", 0.22 * 0.10), ("test-parallel", 2.0 * 2.0))
