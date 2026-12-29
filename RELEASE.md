@@ -81,6 +81,31 @@ The five full-image comparisons below threshold at fixed weighting were
 for most of the image differences. The full image, including the scale,
 remains subject to the 35 dB threshold.
 
+### Raster references for 0.5
+
+The [raster dataset](https://github.com/VEZY/ArchimedLight.jl/releases/tag/fixtures-raster-5e8971ef)
+preserves the historical weighting in all 66 scenes. All 68 configurations,
+including two cache pairs, explicitly set `area_ratio: true`. The new archive
+updates 122 numerical tables and the five images above. The original zenith
+archive and all comparison thresholds remain unchanged. The independent
+energy checks above cover the new unweighted default.
+
+- Artifact tree `5e8971ef03bac44149c81037519432828f9ebd29`
+- Archive SHA-256 `be44d44298e8e74f219f9d81a17a6536d4c8d3a34a2a2be083040c1c53dcae14`
+
+[Documentation media](https://github.com/VEZY/ArchimedLight.jl/actions/runs/52412812150)
+from `1da0161c` use the new default. The two posters and all 46 video frames
+were reviewed at 900 × 700 pixels for camera placement, shadow movement,
+time labels and incident PAR in W/m². The first scene has a wider colour
+scale for small organs. SHA-256 checksums for the reviewed files follow.
+
+```text
+a98dbf6936f9dc2d3cdab08bf85652f47e65477dba2028eda3c1905c30b4dedf  docs/src/assets/archimedlight_day_cycle_1.mp4
+318401be9348076d8decf0ed17ee94db78d7efcc3380ebb8c74aca08e9c28e2f  docs/src/assets/archimedlight_day_cycle_1.png
+b4b5233b8fccb9bca4bb0c0cc73c63281fcd28d53814b65054b79353ef8c498c  docs/src/assets/archimedlight_day_cycle_2.mp4
+ff95c3f4b7561cf4ebb2b2faae5e902934d28d6034e0fa8726503fe0449d6e4b  docs/src/assets/archimedlight_day_cycle_2.png
+```
+
 ### Warm CPU and Metal steps
 
 [Light vector benchmarks](benchmark/light_vector.jl) on an Apple M3 Max
