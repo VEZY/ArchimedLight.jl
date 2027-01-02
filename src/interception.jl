@@ -163,6 +163,8 @@ end
 
 struct PreparedInterceptionData
     geometry::InterceptionSceneData
+    # Owned by this geometry/grid, independently of evictable sky responses.
+    zenith::Base.RefValue{Union{Nothing,Vector{Float64}}}
     node_interception_by_index::Vector{Union{Nothing,InterceptionModel}}
     node_transparency_by_index::Vector{Float64}
     virtual_nodes::Set{Int}
@@ -3757,13 +3759,32 @@ function _opaque_first_order_projection(prepared, direction, options, context)
         projection_workspace=geometry.projection_workspace)
 end
 
+@inline _is_zenith(d) = iszero(d[1]) && iszero(d[2]) && d[3] == 1
+@inline _needs_zenith(prepared, direction) = isnothing(prepared.zenith[]) && _is_zenith(direction)
+
+# Use the original pixel stacks before their workspace is recycled. Unlike
+# light, geometric contact ignores transmission, facet side and area ratios.
+function _geometric_zenith(prepared, projection, options; sorted=false)
+    raw = options.area_ratio ? LightOptions(options; area_ratio=false) : options
+    area = zeros(Float64, length(prepared.geometry.node_ids))
+    return _opaque_sky_area!(area, prepared, projection, raw, zero(area); stacks_sorted=sorted)
+end
+
 function _first_order_visible_area(prepared, projection, direction, options, ::Nothing)
-    _visible_area_from_projection_dense(projection, options, prepared.geometry.plotbox,
+    visible = _visible_area_from_projection_dense(projection, options, prepared.geometry.plotbox,
         prepared.virtual_node_mask, prepared.node_transparency_by_index, prepared.geometry)
+    if _needs_zenith(prepared, direction)
+        prepared.zenith[] = options.area_ratio || _sky_has_transmitting_geometry(prepared) ?
+            _geometric_zenith(prepared, projection, options; sorted=true) : visible
+    end
+    return visible
 end
 
 function _first_order_visible_area(prepared, projection, direction, options, context)
     geometry = prepared.geometry
+    if _needs_zenith(prepared, direction)
+        prepared.zenith[] = _geometric_zenith(prepared, projection, options)
+    end
     facets = _opaque_first_order_projection(prepared, direction, options, context)
     visible = zeros(Float64, length(geometry.node_ids))
     pixel_area = _projection_pixel_area(options, geometry.plotbox)
@@ -4484,6 +4505,7 @@ function _prepare_interception_data(
 
     return PreparedInterceptionData(
         geometry,
+        Ref{Union{Nothing,Vector{Float64}}}(nothing),
         node_interception_by_index,
         _node_transparency_by_index(node_interception_by_index, virtual_node_mask),
         virtual_nodes,
@@ -5509,7 +5531,15 @@ function _rastergpu_project_direction!(
     n_nodes = length(geometry.node_ids)
     # KA queues kernels in order on this task. Wait at host reads, not
     # between clearing scratch space and the kernel that consumes it.
+    save_zenith = _needs_zenith(data.prepared, source_direction)
     sky_counts = sky_area === nothing ? nothing : data.sky_counts_dev
+    # Use integer hit counts before optical corrections. Reuse an existing
+    # reduction whenever possible. A transmitting or one-sided mesh without
+    # a sky-view request needs a temporary counter only on the first pass.
+    if save_zenith && sky_counts === nothing &&
+            (data.opaque !== nothing || _sky_has_transmitting_geometry(data.prepared))
+        sky_counts = _rastergpu_allocate(data.backend, Int32, n_nodes)
+    end
     _rastergpu_clear_direction!(data, sky_counts)
 
     if n_faces > 0 && n_pixels > 0 && n_nodes > 0
@@ -5672,6 +5702,11 @@ function _rastergpu_project_direction!(
     else
         sky_area === nothing || fill!(sky_area, 0.0f0)
         KernelAbstractions.synchronize(data.backend)
+    end
+    if save_zenith
+        device = sky_counts === nothing ? data.visible_counts_dev : sky_counts
+        hits = _rastergpu_host_values!(data.node_counts_host, device)
+        data.prepared.zenith[] = hits .* Float64(plotbox.pixel_area)
     end
     return data
 end
@@ -6030,6 +6065,9 @@ function _compute_first_order(
             _accumulate_projection_hits!(hits_per_node, projection, geometry)
         else
             visible_area = fronts[k].visible
+            if _needs_zenith(prepared, sector.direction)
+                prepared.zenith[] = something(fronts[k].uncorrected, visible_area)
+            end
             hits_per_node .+= fronts[k].hits
             sky_sum === nothing || _accumulate_projected_sky!(sky_sum, sector, visible_area,
                 nothing, prepared, options, nothing)

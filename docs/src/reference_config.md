@@ -318,6 +318,10 @@ This is worthwhile when many time steps are simulated on the same scene.
 
 When this option is enabled, `run_light(sim, meteo)` and repeated `run_light(sim, row)` calls reuse unit directional responses across meteo rows. On both raster backends, that cache stores the first-order response and, when scattering is enabled, the scattered added-light response as well. The time-step results are then reconstructed by weighting those cached unit responses with the true directional fluxes of each row.
 
+The raster solver keeps the vertical first-contact areas
+whenever it projects the zenith, even with `cache_radiation=false`.
+Use [`zenith_areas`](@ref) to read them independently of the light budget.
+
 With `all_in_turtle=false`, the diffuse directions and their unit responses stay
 cached when the explicit sun moves. Only the current solar direction is
 reprojected and its scattered response recomputed. The diffuse irradiance and

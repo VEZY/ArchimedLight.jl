@@ -126,6 +126,7 @@ export read_meteo
 export prepare_meteo
 export interpolate_radiation
 export cache_summary
+export zenith_areas
 export update_scene!
 export update_models!
 export update_options!
