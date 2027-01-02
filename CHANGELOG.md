@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Use `zenith_areas(sim)` to find the horizontal area of each surface
+  exposed to vertical rain. Triangle simulations retain first contact
+  when projecting the zenith, even with `cache_radiation=false`.
+
 ## v0.5.0
 
 ### Added

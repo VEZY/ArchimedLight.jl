@@ -2337,6 +2337,7 @@ function prepare_light_cache(
 end
 
 function cache_summary(cache::LightSimulationCache)
+    zenith = cache.prepared === nothing ? nothing : cache.prepared.zenith[]
     cached_sector_count = sum(length(entry.turtle.sectors) for entry in values(cache.entries); init=0)
     cached_full_response_sector_count =
         sum(
@@ -2354,6 +2355,8 @@ function cache_summary(cache::LightSimulationCache)
         device=cache.rastergpu_data === nothing ? nothing : cache.rastergpu_data.backend,
         estimated_entry_bytes=cache.estimated_entry_bytes,
         resident_bytes=cache.resident_bytes,
+        zenith_cached=zenith !== nothing,
+        zenith_bytes=zenith === nothing ? 0 : sizeof(zenith),
         node_metadata_bytes=cache.node_metadata === nothing ? 0 : Base.summarysize(cache.node_metadata),
         node_metadata_count=cache.node_metadata === nothing ? 0 : length(cache.node_metadata.node_id),
         component_metadata_bytes=component_metadata === nothing ? 0 : Base.summarysize(component_metadata),
@@ -2473,6 +2476,52 @@ function _ensure_light_cache!(sim::LightSimulation)
     return sim.cache
 end
 
+"""
+    zenith_areas(sim::LightSimulation; pixel_size=sim.options.pixel_size,
+                 toricity=sim.options.toricity)
+
+Return a fresh dictionary of horizontal first-contact areas (m²) keyed by
+geometry node ID. Sheltered surfaces have zero area. Virtual sensors and
+ignored geometry are excluded. All physical faces block vertical rays from
+above, regardless of optical transmission, side or `area_ratio`.
+
+A triangle raster simulation retains its exact zenith projection when it
+occurs, even with `cache_radiation=false`. If needed, this call projects just
+the vertical direction. A different pixel size or boundary condition uses a
+separate CPU projection and leaves the simulation grid and its cache intact.
+Use [`update_scene!`](@ref) after changing geometry.
+
+```julia
+areas = zenith_areas(sim)
+first_contact_kg = sum(values(areas)) * rainfall_mm
+```
+"""
+function zenith_areas(sim::LightSimulation; pixel_size::Real=sim.options.pixel_size,
+                      toricity::Bool=sim.options.toricity)
+    cache = _ensure_light_cache!(sim)
+    options = cache.options
+    prepared = cache.prepared
+    prepared === nothing && throw(ArgumentError("Zenith areas require a triangle raster backend"))
+    native = pixel_size == options.pixel_size && toricity == options.toricity
+    if !native
+        options = LightOptions(options; pixel_size=Float64(pixel_size), toricity,
+            scattering=false, area_ratio=false, cache_pixel_table=false)
+        prepared = _prepare_interception_data(cache.scene, cache.models, options)
+    end
+    if isnothing(prepared.zenith[])
+        direction = StaticArrays.SVector(0.0, 0.0, 1.0)
+        if native && cache.rastergpu_data !== nothing
+            _rastergpu_project_direction!(cache.rastergpu_data, direction, options)
+        else
+            projection = _prepared_direction_projection(prepared, direction, options)
+            prepared.zenith[] = _geometric_zenith(prepared, projection, options)
+        end
+    end
+    areas = something(prepared.zenith[])
+    return Dict{Int,Float64}(id => areas[i] for (i,id) in enumerate(prepared.geometry.node_ids)
+                             if !prepared.virtual_node_mask[i])
+end
+
 function _validation_error_message(title::AbstractString, report::ValidationReport; next::AbstractString="")
     parts = String[string(title, ":")]
     append!(parts, ["- " * e for e in report.errors])
@@ -2552,6 +2601,8 @@ Arguments:
 function cache_summary(sim::LightSimulation)
     sim.cache === nothing && return (
         mode=:unprepared,
+        zenith_cached=false,
+        zenith_bytes=0,
         requested_backend=sim.interception_backend,
         resolved_backend=nothing,
         device=nothing,

@@ -2,7 +2,8 @@
 # widened to Float64 (unit_scale = 1f0), so storing Float32 loses no precision.
 const _FrontPixel = Tuple{Float32,Int32}           # depth, physical node slot
 const _FrontSensor = Tuple{Int32,Float32,Int32}    # pixel, depth, sensor slot
-const _FrontSector = NamedTuple{(:visible,:hits),Tuple{Vector{Float64},Vector{Int}}}
+const _FrontSector = NamedTuple{(:visible,:hits,:uncorrected),
+    Tuple{Vector{Float64},Vector{Int},Union{Nothing,Vector{Float64}}}}
 const _FRONT_MAX_PIXELS = 8 * 1024^2
 const _FRONT_MAX_SENSORS = 1024^2
 const _FRONT_MAX_WIDTH = 65536
@@ -56,7 +57,7 @@ function _front_project!(buf, hits, areas, pixels, vertices, faces, ids, directi
     return nothing
 end
 
-function _front_sector!(buf::_FrontBuffer, workspace, geometry, direction, options)
+function _front_sector!(buf::_FrontBuffer, workspace, geometry, direction, options, save_zenith)
     frame = _projection_raster_inputs(geometry.vertices, geometry.faces, direction,
         options, geometry.plotbox, workspace)
     box = frame.plotbox
@@ -95,7 +96,10 @@ function _front_sector!(buf::_FrontBuffer, workspace, geometry, direction, optio
         end
         visible[node] = total
     end
-    return (; visible, hits)
+    # Publish only after all workers succeed. A failed fast pass can still
+    # fall back to the full rasterizer without leaving any cache behind.
+    uncorrected = save_zenith && options.area_ratio ? buf.visible_count .* area : nothing
+    return (; visible, hits, uncorrected)
 end
 
 function _front_worker!(results, cursor, failed, prepared, sectors, options)
@@ -110,7 +114,9 @@ function _front_worker!(results, cursor, failed, prepared, sectors, options)
     while !failed[]
         k = Threads.atomic_add!(cursor, 1)
         k > length(sectors) && break
-        result = _front_sector!(buf, workspace, geometry, sectors[k].direction, options)
+        direction = sectors[k].direction
+        result = _front_sector!(buf, workspace, geometry, direction, options,
+            _needs_zenith(prepared, direction))
         if result === nothing
             failed[] = true
             break

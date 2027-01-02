@@ -389,6 +389,49 @@ cache entries. The cache object itself is an implementation detail; use
 current lightweight metadata snapshot independently of the radiation-response
 cache budget.
 
+### Which surfaces does vertical rain reach?
+
+Use [`zenith_areas`](@ref) on the same triangle simulation you used for light.
+For example, after the coffee simulation above, estimate the volume of a
+1 mm shower that first hits each surface. A horizontal square metre receives
+one litre per millimetre of rain.
+
+```@example api_file_workflow
+area = zenith_areas(sim)
+rain_mm = 1.0
+litres = Dict(id => rain_mm * a for (id, a) in area)
+(; exposed_nodes=count(>(0), values(area)), first_contact_L=sum(values(litres)))
+```
+
+Each pixel counts once for the first physical surface seen from directly
+above. The dictionary maps geometry node IDs to horizontal areas in m².
+Sheltered surfaces have zero area. Virtual sensors let rain pass and have
+no entry. Ground, when present, receives its own share. Optical transmission,
+scattering and the light model’s `area_ratio` correction do not affect these
+areas. First contact precedes any storage, dripping or evaporation.
+
+The standard 46-sector sky includes the zenith. The raster solver keeps
+this projection even with `cache_radiation=false`. Calling `zenith_areas`
+before a light step, or after using a sky without an exact vertical direction,
+computes just the missing projection. The returned dictionary is a copy.
+After growth or pruning, call `update_scene!` and request the areas again.
+
+The default grid follows `sim.options`. A periodic grid tiles the plot and
+wraps overhanging geometry. A finite grid frames the mesh and can extend
+past the plot edges. Changing the grid can change which pixels an organ
+covers. You can request a separate CPU projection without replacing the
+one used by the light simulation.
+
+```@example api_file_workflow
+plot_areas = zenith_areas(sim; pixel_size=0.005, toricity=true)
+info = cache_summary(sim)
+(; area_m2=sum(values(plot_areas)), cached=info.zenith_cached, bytes=info.zenith_bytes)
+```
+
+`zenith_cached` and `zenith_bytes` describe the projection on the simulation’s
+own grid. Its storage is one `Float64` per geometry node, accounted for
+separately from the cache of radiation responses.
+
 ## Backend Selection
 
 Triangle simulations default to `interception_backend=:raster_cpu`. Load
